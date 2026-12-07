@@ -430,6 +430,17 @@ input[type=range].muted::-webkit-slider-runnable-track { background: linear-grad
 #barNet .st { display: inline-block; min-width: 62px; text-align: right; }
 .bar-stats .st { display: inline-block; min-width: 50px; }
 .bar-btn { padding: 0 8px; }
+/* Consumo de Claude y batería del ratón */
+.bar-usage, .bar-mouse { gap: 5px; font-variant-numeric: tabular-nums; }
+.bar-usage .st + .st { margin-left: 4px; }
+.bar-usage > svg { color: #d97757; }
+.bar-usage .st.warn, .bar-mouse.low .st { color: #f5b14c; }
+.bar-usage .st.crit { color: #ff6b6b; }
+.bar-usage .st.old { color: var(--sub); }
+.bar-mouse { cursor: default; }
+.bar-mouse.low > svg { color: #f5b14c; }
+.bar-mouse .chg { display: inline-flex; margin-left: -4px; color: #7ee787; }
+.bar-mouse .chg svg { width: 10px; height: 10px; }
 
 
 /* ================= v7: lengüeta con curvas en S (sin picos) ================= */

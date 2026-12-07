@@ -1051,7 +1051,7 @@ function scheduleFit() { cancelAnimationFrame(fitRaf); fitRaf = requestAnimation
 function fitBar() {
   const right = document.querySelector('.bar-right');
   const trayItems = [...$('barTray').querySelectorAll('.bar-tray-item:not(.more-tray)')];
-  const steps = [$('barNet'), $('barStats'), $('barMediaTxt')];
+  const steps = [$('barNet'), $('barStats'), $('barMediaTxt'), $('barUsage'), $('barMouse')];
   [...steps, ...trayItems].forEach((el) => el.classList.remove('fit-hidden'));
   const over = () => right.scrollWidth > right.clientWidth + 1;
   for (const el of steps) { if (!over()) return; el.classList.add('fit-hidden'); }
@@ -1072,6 +1072,45 @@ function renderBarStats() {
 }
 async function pollBarStats() { barStats = await notch.stats(); renderBarStats(); }
 setInterval(pollBarStats, 3000);
+
+// ---- Consumo de Claude (5 h · 7 días) y batería del ratón ----
+function agoTxt(ms) {
+  const m = Math.round(ms / 60000);
+  if (m < 1) return 'ahora';
+  if (m < 60) return `hace ${m} min`;
+  const h = Math.round(m / 60);
+  return h < 48 ? `hace ${h} h` : `hace ${Math.round(h / 24)} d`;
+}
+function renderBarExtras(x) {
+  const now = (x && x.now) || Date.now();
+  const u = x && x.usage;
+  const ub = $('barUsage');
+  // Muestra de hace más de 7 días: ya no dice nada
+  ub.hidden = !u || now - u.t > 7 * 864e5;
+  if (!ub.hidden) {
+    // Si la muestra tiene más de 5 h, la ventana de 5 h ya se ha reiniciado desde entonces
+    const fhOld = now - u.t > 5 * 36e5;
+    const lvl = (v) => (v >= 90 ? 'crit' : v >= 70 ? 'warn' : '');
+    ub.innerHTML = `${icon('claude')}<span class="st ${fhOld ? 'old' : lvl(u.fh)}"><span class="k">5h</span>${fhOld ? '—' : Math.round(u.fh) + '%'}</span>`
+      + `<span class="st ${lvl(u.sd)}"><span class="k">7d</span>${Math.round(u.sd)}%</span>`;
+    ub.title = `Consumo del plan de Claude\nSesión (5 h): ${fhOld ? 'reiniciada' : Math.round(u.fh) + '%'}\nSemana (7 días): ${Math.round(u.sd)}%\nDato de la app de Claude, ${agoTxt(now - u.t)}`;
+  }
+  const mo = x && x.mouse;
+  const mb = $('barMouse');
+  // Synapse lo apunta cada ~2,5 min; si lleva más de 20 min sin dato, el ratón está apagado o desconectado
+  mb.hidden = !mo || now - mo.t > 20 * 60000;
+  if (!mb.hidden) {
+    const low = !mo.charging && mo.level <= 20;
+    mb.className = `bar-btn bar-mouse${low ? ' low' : ''}${mo.charging ? ' charging' : ''}`;
+    mb.innerHTML = `${icon('mouse')}${mo.charging ? `<span class="chg">${icon('bolt')}</span>` : ''}<span class="st">${mo.level}%</span>`;
+    mb.title = `Batería del ratón: ${mo.level}%${mo.charging ? ' · cargando' : ''}\nDato de Razer Synapse, ${agoTxt(now - mo.t)}`;
+  }
+  scheduleFit();
+}
+async function pollBarExtras() { try { renderBarExtras(await notch.barExtras()); } catch {} }
+pollBarExtras();
+setInterval(pollBarExtras, 60000);
+$('barUsage').onclick = () => notch.claudeUsageOpen();
 function renderBarTray() {
   // Solo los que has fijado (en el orden en que los fijaste); la flecha abre la bandeja completa.
   const pins = (S.cfg && S.cfg.barTrayPins) || [];

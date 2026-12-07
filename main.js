@@ -476,6 +476,67 @@ ipcMain.handle('todo-delete', async (_e, id) => {
 });
 ipcMain.handle('stats', async () => { try { return await home('/api/stats'); } catch { return null; } });
 
+// ---------------- Barra: consumo de Claude y batería del ratón ----------------
+// Consumo del plan: la app de Claude guarda muestras (fh = ventana de 5 h, sd = 7 días, en %)
+// mientras está abierta. Se toma la más reciente de todas las carpetas de datos de la app.
+function claudeUsage() {
+  const root = path.join(process.env.LOCALAPPDATA || '', 'Claude-Data');
+  let best = null;
+  let dirs = [];
+  try { dirs = fs.readdirSync(root); } catch { return null; }
+  for (const d of dirs) {
+    try {
+      const j = JSON.parse(fs.readFileSync(path.join(root, d, 'plan-usage-history.json'), 'utf8'));
+      for (const s of j.samples || []) if (s && s.u && (!best || s.t > best.t)) best = s;
+    } catch {}
+  }
+  if (!best) return null;
+  return { fh: best.u.fh, sd: best.u.sd, t: best.t };
+}
+// Batería del ratón: Razer Synapse escribe en su log el estado cada ~2,5 min.
+function tailFile(file, bytes) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const size = fs.fstatSync(fd).size;
+    const len = Math.min(bytes, size);
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, size - len);
+    return buf.toString('utf8');
+  } finally { fs.closeSync(fd); }
+}
+function mouseBattery() {
+  const dir = path.join(process.env.LOCALAPPDATA || '', 'Razer', 'RazerAppEngine', 'User Data', 'Logs');
+  let files = [];
+  try {
+    files = fs.readdirSync(dir).filter((f) => /^products_\d+_mw .*\.log$/.test(f))
+      .map((f) => ({ f: path.join(dir, f), m: fs.statSync(path.join(dir, f)).mtimeMs }))
+      .sort((a, b) => b.m - a.m);
+  } catch { return null; }
+  for (const { f } of files) {
+    let txt = '';
+    try { txt = tailFile(f, 256 * 1024); } catch { continue; }
+    const re = /^\[(\d{4})\/(\d\d)\/(\d\d) (\d\d):(\d\d):(\d\d)[^\]]*\].*GET_BATTERY_STATE (\{.*\})\s*$/gm;
+    let last = null, m;
+    while ((m = re.exec(txt))) last = m;
+    if (!last) continue;
+    try {
+      const st = JSON.parse(last[7]);
+      if (!st.isSuccess || typeof st.level !== 'number') continue;
+      const t = new Date(+last[1], +last[2] - 1, +last[3], +last[4], +last[5], +last[6]).getTime();
+      const name = (f.match(/products_(\d+)_mw/) || [])[1];
+      return { level: st.level, charging: /^Charging/i.test(st.chargingStatus || ''), status: st.chargingStatus, t, product: name };
+    } catch {}
+  }
+  return null;
+}
+ipcMain.on('claude-usage-open', () => { handForegroundToLaunch(); shell.openExternal('https://claude.ai/settings/usage'); });
+ipcMain.handle('bar-extras', () => {
+  let usage = null, mouse = null;
+  try { usage = claudeUsage(); } catch (e) { log('usage', e.message); }
+  try { mouse = mouseBattery(); } catch (e) { log('mouse', e.message); }
+  return { usage, mouse, now: Date.now() };
+});
+
 // ---------------- Claude Code (hooks) ----------------
 const sessions = new Map();
 const pending = new Map(); // permisos esperando respuesta: id -> { info, resolve }

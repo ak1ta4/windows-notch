@@ -28,6 +28,8 @@ contextBridge.exposeInMainWorld('notch', {
   todoToggle:(id) => ipcRenderer.invoke('todo-toggle', id),
   todoDelete: (id) => ipcRenderer.invoke('todo-delete', id),
   stats: () => ipcRenderer.invoke('stats'),
+  barExtras: () => ipcRenderer.invoke('bar-extras'),
+  claudeUsageOpen: () => ipcRenderer.send('claude-usage-open'),
   openHome: () => ipcRenderer.invoke('open-home'),
   openFolder: (i) => ipcRenderer.invoke('open-folder', i),
   openUri: (u) => ipcRenderer.invoke('open-uri', u),
