@@ -1051,7 +1051,7 @@ function scheduleFit() { cancelAnimationFrame(fitRaf); fitRaf = requestAnimation
 function fitBar() {
   const right = document.querySelector('.bar-right');
   const trayItems = [...$('barTray').querySelectorAll('.bar-tray-item:not(.more-tray)')];
-  const steps = [$('barNet'), $('barStats'), $('barMediaTxt'), $('barUsage'), $('barMouse')];
+  const steps = [$('barNet'), $('barStats'), $('barMediaTxt'), $('barUsage'), $('barGemini'), $('barMouse')];
   [...steps, ...trayItems].forEach((el) => el.classList.remove('fit-hidden'));
   const over = () => right.scrollWidth > right.clientWidth + 1;
   for (const el of steps) { if (!over()) return; el.classList.add('fit-hidden'); }
@@ -1094,6 +1094,16 @@ function renderBarExtras(x) {
     ub.innerHTML = `${icon('claude')}<span class="st ${fhOld ? 'old' : lvl(u.fh)}"><span class="k">5h</span>${fhOld ? '—' : Math.round(u.fh) + '%'}</span>`
       + `<span class="st ${lvl(u.sd)}"><span class="k">7d</span>${Math.round(u.sd)}%</span>`;
     ub.title = `Consumo del plan de Claude\nSesión (5 h): ${fhOld ? 'reiniciada' : Math.round(u.fh) + '%'}\nSemana (7 días): ${Math.round(u.sd)}%\nDato de la app de Claude, ${agoTxt(now - u.t)}`;
+  }
+  const g = x && x.gemini;
+  const gb = $('barGemini');
+  gb.hidden = !g;
+  if (g) {
+    const lvl = g.used >= 90 ? 'crit' : g.used >= 70 ? 'warn' : '';
+    gb.innerHTML = `${icon('gemini')}<span class="st ${lvl}">${Math.round(g.used)}%</span>`;
+    const r = g.reset ? new Date(g.reset) : null;
+    const rTxt = r ? `${r.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })}${r.toDateString() !== new Date(now).toDateString() ? ' del ' + r.toLocaleDateString('es-ES', { day: 'numeric', month: 'short' }) : ''}` : '';
+    gb.title = `Consumo de Gemini (Antigravity): ${g.used}% usado${rTxt ? `\nSe reinicia a las ${rTxt}` : ''}`;
   }
   const mo = x && x.mouse;
   const mb = $('barMouse');

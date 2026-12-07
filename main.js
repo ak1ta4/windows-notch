@@ -529,12 +529,53 @@ function mouseBattery() {
   }
   return null;
 }
+// Consumo de Gemini: lo da el servidor local de Antigravity (solo si está abierto). Su puerto y su token CSRF
+// están en ~/.gemini/antigravity/daemon/hub_*.json y cambian en cada arranque; la petición no sale del PC.
+function geminiUsage() {
+  const dir = path.join(os.homedir(), '.gemini', 'antigravity', 'daemon');
+  let hub = null;
+  try {
+    const f = fs.readdirSync(dir).filter((n) => /^hub_\d+\.json$/.test(n))
+      .map((n) => ({ n, m: fs.statSync(path.join(dir, n)).mtimeMs })).sort((a, b) => b.m - a.m)[0];
+    if (f) hub = JSON.parse(fs.readFileSync(path.join(dir, f.n), 'utf8'));
+  } catch {}
+  if (!hub || !hub.httpPort || !hub.csrfToken) return Promise.resolve(null);
+  try { process.kill(hub.pid, 0); } catch { return Promise.resolve(null); } // Antigravity cerrado
+  const body = JSON.stringify({ metadata: { ideName: 'antigravity', extensionName: 'antigravity', locale: 'en' } });
+  return new Promise((resolve) => {
+    const req = require('http').request({
+      host: '127.0.0.1', port: hub.httpPort, method: 'POST', timeout: 5000,
+      path: '/exa.language_server_pb.LanguageServerService/GetUserStatus',
+      headers: { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1', 'X-Codeium-Csrf-Token': hub.csrfToken, 'Content-Length': Buffer.byteLength(body) },
+    }, (res) => {
+      let data = '';
+      res.on('data', (c) => { data += c; });
+      res.on('end', () => {
+        try {
+          const cfgs = JSON.parse(data).userStatus.cascadeModelConfigData.clientModelConfigs || [];
+          // Los modelos Gemini comparten cuota: se toma el que menos le queda
+          let best = null;
+          for (const c of cfgs) {
+            const q = c.quotaInfo;
+            if (!q || !/^Gemini/i.test(c.label || '') || typeof q.remainingFraction !== 'number') continue;
+            if (!best || q.remainingFraction < best.left) best = { left: q.remainingFraction, reset: q.resetTime };
+          }
+          resolve(best && { used: Math.round((1 - best.left) * 1000) / 10, reset: best.reset ? Date.parse(best.reset) : null });
+        } catch { resolve(null); }
+      });
+    });
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => resolve(null));
+    req.end(body);
+  });
+}
 ipcMain.on('claude-usage-open', () => { handForegroundToLaunch(); shell.openExternal('https://claude.ai/settings/usage'); });
-ipcMain.handle('bar-extras', () => {
-  let usage = null, mouse = null;
+ipcMain.handle('bar-extras', async () => {
+  let usage = null, mouse = null, gemini = null;
   try { usage = claudeUsage(); } catch (e) { log('usage', e.message); }
   try { mouse = mouseBattery(); } catch (e) { log('mouse', e.message); }
-  return { usage, mouse, now: Date.now() };
+  try { gemini = await geminiUsage(); } catch (e) { log('gemini', e.message); }
+  return { usage, mouse, gemini, now: Date.now() };
 });
 
 // ---------------- Claude Code (hooks) ----------------

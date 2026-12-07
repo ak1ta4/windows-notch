@@ -434,6 +434,8 @@ input[type=range].muted::-webkit-slider-runnable-track { background: linear-grad
 .bar-usage, .bar-mouse { gap: 5px; font-variant-numeric: tabular-nums; }
 .bar-usage .st + .st { margin-left: 4px; }
 .bar-usage > svg { color: #d97757; }
+.bar-gemini { cursor: default; }
+.bar-gemini > svg { color: #6ea8fe; fill: currentColor; stroke: none; }
 .bar-usage .st.warn, .bar-mouse.low .st { color: #f5b14c; }
 .bar-usage .st.crit { color: #ff6b6b; }
 .bar-usage .st.old { color: var(--sub); }

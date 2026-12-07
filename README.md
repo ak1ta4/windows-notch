@@ -43,7 +43,7 @@ las ventanas maximizadas o en mosaico se colocan debajo.
 |------|-----------|
 | Izquierda | Etiqueta (menú de carpetas, apps y energía) y título de la ventana activa con su icono |
 | Centro | La isla (hora y fecha, o lo que esté pasando) |
-| Derecha | Lo que suena · CPU/RAM/GPU · velocidad de red · consumo de Claude · batería del ratón · iconos de bandeja fijados · volumen · idioma del teclado |
+| Derecha | Lo que suena · CPU/RAM/GPU · velocidad de red · consumo de Claude · consumo de Gemini · batería del ratón · iconos de bandeja fijados · volumen · idioma del teclado |
 
 - **Volumen**: clic → elegir la salida de audio predeterminada · clic derecho → mezclador con el volumen de cada
   aplicación · rueda → volumen general · clic central → silenciar.
@@ -53,9 +53,12 @@ las ventanas maximizadas o en mosaico se colocan debajo.
   app de Claude (`Claude-Data\*\plan-usage-history.json`), así que se actualiza mientras la app está abierta; si
   el dato tiene más de 5 h, la sesión sale como «—» (ya se ha reiniciado). Amarillo desde el 70 %, rojo desde el
   90 %. Clic → página de uso en claude.ai.
+- **Consumo de Gemini**: % usado de la cuota de los modelos Gemini en Antigravity y, al pasar el ratón, cuándo se
+  reinicia. Se pregunta al servidor local de Antigravity (puerto y token de `~/.gemini\antigravity\daemon\hub_*.json`),
+  así que solo aparece con Antigravity abierto y la petición no sale del PC.
 - **Batería del ratón**: la lee del log de Razer Synapse (lo apunta cada ~2,5 min). Se oculta si el ratón está
   apagado o Synapse no da dato en 20 min; amarillo con 20 % o menos y rayo verde mientras carga.
-- Si no cabe todo, se van ocultando por prioridad (red, estadísticas, texto de la canción, consumo, ratón, iconos).
+- Si no cabe todo, se van ocultando por prioridad (red, estadísticas, texto de la canción, consumo de Claude, Gemini, ratón, iconos).
 
 ### Isla (compacta)
 - Hora y fecha.
