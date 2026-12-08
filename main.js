@@ -1,5 +1,5 @@
-const { app, BrowserWindow, ipcMain, screen, shell, Menu, session, desktopCapturer, globalShortcut } = require('electron');
-const { spawn, execFile } = require('child_process');
+const { app, BrowserWindow, ipcMain, screen, shell, Menu, session, desktopCapturer, globalShortcut, clipboard } = require('electron');
+const { spawn, execFile, execFileSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -7,7 +7,6 @@ const http = require('http');
 const crypto = require('crypto');
 
 const WIN_H = 720;      // alto de la ventana (barra + panel desplegado); el ancho es el del monitor
-const CC_PORT = 47321;
 
 if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
 
@@ -35,11 +34,19 @@ const defaultConfig = {
   collapseDelay: 1200,     // ms antes de cerrar el panel al sacar el ratón
   tray: true,              // bandeja del sistema dentro del notch
   launcherHotkey: 'Alt+S', // atajo global del buscador (formato de Electron: 'Alt+S', 'Ctrl+Shift+Space'...)
-  askHotkey: 'Alt+Q',      // atajo global para preguntar a la IA (apartado de Claude)
+  askHotkey: 'Alt+Q',      // atajo global para preguntar a Gemini (pestaña IA)
   barTrayPins: [],         // iconos de la bandeja fijados en la barra (se eligen en la pestaña Bandeja)
   rim: true,               // borde y halo alrededor de la isla (para que se vea en OLED)
   rimStrength: 1,          // intensidad del borde: 0.5 suave, 1 normal, 2 marcado
-  claudeCli: '',           // ruta a claude.exe para "Pregúntale a Claude" (vacío = ~/.local/bin/claude.exe)
+  geminiModel: 'gemini-4-hydrogen', // modelo de Gemini para "Pregúntale a Gemini"
+  geminiThinking: 'low',   // nivel de razonamiento (low / medium / high)
+  geminiApiKey: '',        // clave de la API de Gemini (si está vacía usa aiProviders[gemini] o GEMINI_API_KEY)
+  localAi: {               // servidor local llama.cpp (Qwen4, etc.)
+    host: '127.0.0.1',
+    port: 8080,
+    selected: 'qwen4-cyber',
+    models: [],
+  },
 };
 function loadConfig() {
   const file = path.join(__dirname, 'config.json');
@@ -474,25 +481,17 @@ ipcMain.handle('todo-toggle', async (_e, id) => {
 ipcMain.handle('todo-delete', async (_e, id) => {
   try { return await editTodos((t) => t.filter((x) => x.id !== id)); } catch { return getTodos(); }
 });
-ipcMain.handle('stats', async () => { try { return await home('/api/stats'); } catch { return null; } });
-
-// ---------------- Barra: consumo de Claude y batería del ratón ----------------
-// Consumo del plan: la app de Claude guarda muestras (fh = ventana de 5 h, sd = 7 días, en %)
-// mientras está abierta. Se toma la más reciente de todas las carpetas de datos de la app.
-function claudeUsage() {
-  const root = path.join(process.env.LOCALAPPDATA || '', 'Claude-Data');
-  let best = null;
-  let dirs = [];
-  try { dirs = fs.readdirSync(root); } catch { return null; }
-  for (const d of dirs) {
-    try {
-      const j = JSON.parse(fs.readFileSync(path.join(root, d, 'plan-usage-history.json'), 'utf8'));
-      for (const s of j.samples || []) if (s && s.u && (!best || s.t > best.t)) best = s;
-    } catch {}
+ipcMain.handle('stats', async () => {
+  let s = null;
+  try { s = await home('/api/stats'); } catch { return null; }
+  if (s && (!s.gpu || s.gpu.util == null)) {
+    const g = await readGpuVram();
+    if (g) s.gpu = { name: g.name, util: g.util, temp: g.temp, vramUsed: g.usedGb, vramTotal: g.totalGb };
   }
-  if (!best) return null;
-  return { fh: best.u.fh, sd: best.u.sd, t: best.t };
-}
+  return s;
+});
+
+// ---------------- Barra: consumo de Gemini (Antigravity) y batería del ratón ----------------
 // Batería del ratón: Razer Synapse escribe en su log el estado cada ~2,5 min.
 function tailFile(file, bytes) {
   const fd = fs.openSync(file, 'r');
@@ -529,172 +528,69 @@ function mouseBattery() {
   }
   return null;
 }
-// Consumo de Gemini: lo da el servidor local de Antigravity (solo si está abierto). Su puerto y su token CSRF
-// están en ~/.gemini/antigravity/daemon/hub_*.json y cambian en cada arranque; la petición no sale del PC.
+// Consumo de Gemini: lo da el CLI oficial de Antigravity (agy usage --json), que devuelve tanto
+// la ventana de 5 h como la semanal y funciona aunque la app de Antigravity esté cerrada.
+// Se guarda en caché en disco para que nunca desaparezca ni dé errores si falla la red.
+const GEMINI_CACHE = () => path.join(app.getPath('userData'), 'gemini-usage-cache.json');
+let geminiCache = null;
+function loadGeminiCache() {
+  if (geminiCache) return geminiCache;
+  try { geminiCache = JSON.parse(fs.readFileSync(GEMINI_CACHE(), 'utf8')); } catch {}
+  return geminiCache;
+}
+function saveGeminiCache(data) {
+  geminiCache = data;
+  try { fs.writeFileSync(GEMINI_CACHE(), JSON.stringify(data)); } catch {}
+}
+function findAgyCli() {
+  const cands = [
+    config.agyCli,
+    path.join(process.env.LOCALAPPDATA || '', 'agy', 'bin', 'agy.exe'),
+    path.join(os.homedir(), '.agy', 'bin', 'agy.exe'),
+    path.join(os.homedir(), '.local', 'bin', 'agy.exe'),
+  ].filter(Boolean);
+  for (const p of cands) if (fs.existsSync(p)) return p;
+  return 'agy';
+}
+function parseBucket(b) {
+  if (!b || typeof b.remaining_fraction !== 'number') return null;
+  const left = Math.max(0, Math.min(1, b.remaining_fraction));
+  return {
+    used: Math.round((1 - left) * 1000) / 10,
+    left: Math.round(left * 1000) / 10,
+    reset: b.reset_time ? Date.parse(b.reset_time) : null,
+  };
+}
 function geminiUsage() {
-  const dir = path.join(os.homedir(), '.gemini', 'antigravity', 'daemon');
-  let hub = null;
-  try {
-    const f = fs.readdirSync(dir).filter((n) => /^hub_\d+\.json$/.test(n))
-      .map((n) => ({ n, m: fs.statSync(path.join(dir, n)).mtimeMs })).sort((a, b) => b.m - a.m)[0];
-    if (f) hub = JSON.parse(fs.readFileSync(path.join(dir, f.n), 'utf8'));
-  } catch {}
-  if (!hub || !hub.httpPort || !hub.csrfToken) return Promise.resolve(null);
-  try { process.kill(hub.pid, 0); } catch { return Promise.resolve(null); } // Antigravity cerrado
-  const body = JSON.stringify({ metadata: { ideName: 'antigravity', extensionName: 'antigravity', locale: 'en' } });
+  const exe = findAgyCli();
   return new Promise((resolve) => {
-    const req = require('http').request({
-      host: '127.0.0.1', port: hub.httpPort, method: 'POST', timeout: 5000,
-      path: '/exa.language_server_pb.LanguageServerService/GetUserStatus',
-      headers: { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1', 'X-Codeium-Csrf-Token': hub.csrfToken, 'Content-Length': Buffer.byteLength(body) },
-    }, (res) => {
-      let data = '';
-      res.on('data', (c) => { data += c; });
-      res.on('end', () => {
+    execFile(exe, ['usage', '--json'], { windowsHide: true, timeout: 10000 }, (err, out) => {
+      if (!err && out) {
         try {
-          const cfgs = JSON.parse(data).userStatus.cascadeModelConfigData.clientModelConfigs || [];
-          // Los modelos Gemini comparten cuota: se toma el que menos le queda
-          let best = null;
-          for (const c of cfgs) {
-            const q = c.quotaInfo;
-            if (!q || !/^Gemini/i.test(c.label || '') || typeof q.remainingFraction !== 'number') continue;
-            if (!best || q.remainingFraction < best.left) best = { left: q.remainingFraction, reset: q.resetTime };
+          const j = JSON.parse(String(out).trim());
+          const groups = (j.command && j.command.data && j.command.data.groups) || [];
+          const gem = groups.find((g) => /^Gemini/i.test(g.name || '')) || groups[0];
+          const buckets = (gem && gem.buckets) || [];
+          const fh = parseBucket(buckets.find((b) => b.window === '5h' || b.id === 'gemini-5h'));
+          const wk = parseBucket(buckets.find((b) => b.window === 'weekly' || b.id === 'gemini-weekly'));
+          if (fh || wk) {
+            const fresh = { fh, wk, t: Date.now() };
+            saveGeminiCache(fresh);
+            return resolve({ ...fresh, live: true });
           }
-          resolve(best && { used: Math.round((1 - best.left) * 1000) / 10, reset: best.reset ? Date.parse(best.reset) : null });
-        } catch { resolve(null); }
-      });
+        } catch {}
+      }
+      const cached = loadGeminiCache();
+      resolve(cached ? { ...cached, live: false } : null);
     });
-    req.on('timeout', () => req.destroy());
-    req.on('error', () => resolve(null));
-    req.end(body);
   });
 }
-ipcMain.on('claude-usage-open', () => { handForegroundToLaunch(); shell.openExternal('https://claude.ai/settings/usage'); });
 ipcMain.handle('bar-extras', async () => {
-  let usage = null, mouse = null, gemini = null;
-  try { usage = claudeUsage(); } catch (e) { log('usage', e.message); }
+  let mouse = null, gemini = null;
   try { mouse = mouseBattery(); } catch (e) { log('mouse', e.message); }
   try { gemini = await geminiUsage(); } catch (e) { log('gemini', e.message); }
-  return { usage, mouse, gemini, now: Date.now() };
+  return { mouse, gemini, now: Date.now() };
 });
-
-// ---------------- Claude Code (hooks) ----------------
-const sessions = new Map();
-const pending = new Map(); // permisos esperando respuesta: id -> { info, resolve }
-const VERBS = {
-  Read: 'Leyendo', Edit: 'Editando', MultiEdit: 'Editando', Write: 'Escribiendo', NotebookEdit: 'Editando',
-  Bash: 'Ejecutando', PowerShell: 'Ejecutando', Grep: 'Buscando', Glob: 'Buscando',
-  WebFetch: 'Leyendo web', WebSearch: 'Buscando en web', Task: 'Subagente', Agent: 'Subagente', TodoWrite: 'Planificando',
-};
-function describe(ev) {
-  const t = ev.tool_name || '';
-  const i = ev.tool_input || {};
-  const verb = VERBS[t] || (t.startsWith('mcp__') ? 'Herramienta' : t || 'Trabajando');
-  let obj = '';
-  if (i.file_path || i.notebook_path) obj = path.basename(i.file_path || i.notebook_path);
-  else if (i.command) obj = String(i.command).split('\n')[0].slice(0, 48);
-  else if (i.pattern) obj = String(i.pattern).slice(0, 40);
-  else if (i.url) { try { obj = new URL(i.url).hostname; } catch {} }
-  else if (i.query) obj = String(i.query).slice(0, 40);
-  else if (i.description) obj = String(i.description).slice(0, 40);
-  else if (t.startsWith('mcp__')) obj = t.split('__').pop();
-  return { verb, obj };
-}
-const pendingList = () => [...pending.values()].map((p) => p.info);
-function clearPendingFor(sessionId) {
-  for (const [id, p] of pending) if (p.info.session === sessionId) { p.resolve(null); pending.delete(id); }
-  send('claude-pending', pendingList());
-}
-// Sesiones que vienen de "Pregúntale a Claude" (abiertas luego en la app): no se listan en el notch
-const isAskSession = (ev) => !!ev.cwd && path.resolve(String(ev.cwd)).toLowerCase() === path.resolve(ASK_DIR).toLowerCase();
-function onClaudeEvent(ev) {
-  if (isAskSession(ev)) { if (ev.session_id && sessions.delete(ev.session_id)) send('claude', [...sessions.values()]); return; }
-  log('claude', ev.hook_event_name, ev.notification_type || '', ev.tool_name || '', String(ev.session_id || '').slice(0, 8));
-  const id = ev.session_id || 'default';
-  const s = sessions.get(id) || { id, project: ev.cwd ? path.basename(ev.cwd) : 'Claude', status: 'idle', verb: '', obj: '', history: [] };
-  if (ev.cwd) s.project = path.basename(ev.cwd);
-  if (Number.isInteger(ev.ppid) && ev.ppid > 0) s.pid = ev.ppid; // proceso que lanzó el hook: lleva a su ventana
-  s.t = Date.now();
-  switch (ev.hook_event_name) {
-    case 'SessionStart': s.status = 'idle'; s.verb = 'Sesión iniciada'; s.obj = ''; break;
-    case 'UserPromptSubmit': s.status = 'working'; s.verb = 'Pensando'; s.obj = ''; clearPendingFor(id); break;
-    case 'PreToolUse': { const d = describe(ev); s.status = 'working'; s.verb = d.verb; s.obj = d.obj; s.history.unshift(`${d.verb} ${d.obj}`.trim()); s.history.length = Math.min(s.history.length, 6); break; }
-    case 'PostToolUse': s.status = 'working'; clearPendingFor(id); break; // si se respondió en la terminal
-    case 'Notification':
-      if (ev.notification_type === 'idle_prompt') { s.status = s.status === 'done' ? 'done' : 'idle'; break; }
-      s.status = 'waiting'; s.verb = 'Necesita tu atención'; s.obj = (ev.message || '').slice(0, 80); break;
-    case 'Stop': s.status = 'done'; s.verb = 'Listo'; s.obj = ''; clearPendingFor(id); break;
-    case 'SessionEnd': sessions.delete(id); clearPendingFor(id); send('claude', [...sessions.values()]); return;
-  }
-  sessions.set(id, s);
-  send('claude', [...sessions.values()]);
-  if (ev.hook_event_name === 'Stop' || (ev.hook_event_name === 'Notification' && s.status === 'waiting')) send('claude-alert', { kind: ev.hook_event_name, session: s });
-}
-setInterval(() => {
-  const now = Date.now(); let changed = false;
-  for (const [id, s] of sessions) if (now - s.t > 45 * 60e3) { sessions.delete(id); changed = true; }
-  if (changed) send('claude', [...sessions.values()]);
-}, 60e3);
-
-// El hook PermissionRequest espera aquí la respuesta (Permitir / Denegar desde el notch).
-function onPermission(ev, res, req) {
-  log('claude PermissionRequest', ev.tool_name, String(ev.session_id || '').slice(0, 8));
-  const id = crypto.randomUUID();
-  const d = describe(ev);
-  const i = ev.tool_input || {};
-  const info = {
-    id, session: ev.session_id || 'default',
-    project: ev.cwd ? path.basename(ev.cwd) : 'Claude',
-    tool: ev.tool_name || '', verb: d.verb, obj: d.obj,
-    detail: String(i.command || i.file_path || i.url || i.description || '').slice(0, 300),
-    t: Date.now(),
-  };
-  if (Array.isArray(i.questions) && i.questions.length) {
-    info.questions = i.questions;
-    info.verb = 'Te pregunta'; info.obj = String(i.questions[0].header || i.questions[0].question || '').slice(0, 48); info.detail = '';
-  }
-  let done = false;
-  const finish = (decision, answers) => {
-    if (done) return; done = true;
-    pending.delete(id); clearTimeout(timer);
-    send('claude-pending', pendingList());
-    if (!res.writableEnded) res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ decision, answers }));
-  };
-  const timer = setTimeout(() => finish(null), 110e3); // después, sigue el diálogo normal de Claude
-  pending.set(id, { info, resolve: finish });
-  // Si Claude corta el hook (respondiste en la terminal) se cierra la conexión antes de contestar.
-  // Ojo: req 'close' salta al terminar de leer el cuerpo; el que indica el corte es el de la respuesta.
-  res.on('close', () => { if (!res.writableEnded) finish(null); });
-  const s = sessions.get(info.session); if (s) { s.status = 'waiting'; s.verb = 'Pide permiso'; s.obj = `${d.verb} ${d.obj}`.trim(); send('claude', [...sessions.values()]); }
-  send('claude-pending', pendingList());
-  send('claude-alert', { kind: 'Permission', session: s || { id: info.session, project: info.project } });
-}
-ipcMain.on('claude-decide', (_e, { id, decision, answers }) => {
-  const p = pending.get(id);
-  if (!p || (decision !== 'allow' && decision !== 'deny')) return;
-  // Respuestas a AskUserQuestion: { "texto de la pregunta": "opción elegida" }
-  let ans;
-  if (decision === 'allow' && p.info.questions && answers && typeof answers === 'object') {
-    ans = {};
-    for (const q of p.info.questions) if (typeof answers[q.question] === 'string') ans[q.question] = answers[q.question].slice(0, 1000);
-  }
-  p.resolve(decision, ans);
-});
-ipcMain.handle('claude-pending', () => pendingList());
-
-function startClaudeServer() {
-  http.createServer((req, res) => {
-    if (req.method !== 'POST' || (req.url !== '/cc' && req.url !== '/cc/permission')) { res.writeHead(404).end(); return; }
-    let body = '';
-    req.on('data', (c) => { body += c; if (body.length > 1e6) req.destroy(); });
-    req.on('end', () => {
-      let ev; try { ev = JSON.parse(body); } catch { res.writeHead(400).end(); return; }
-      if (req.url === '/cc/permission') { onPermission(ev, res, req); return; }
-      try { onClaudeEvent(ev); } catch {}
-      res.writeHead(204).end();
-    });
-  }).on('error', (e) => console.error('[cc-server]', e.message)).listen(CC_PORT, '127.0.0.1');
-}
 
 // ---------------- Utilidades del sistema ----------------
 function run(cmd, args) { return new Promise((r) => execFile(cmd, args, { windowsHide: true }, (e, out) => r(e ? '' : out))); }
@@ -753,170 +649,399 @@ ipcMain.on('tray-click', (_e, { key, button }) => {
   if (!wasFocusable) setTimeout(() => { if (!hold) releaseFocus(); }, 1500);
 });
 
-// ---------------- "Pregúntale a Claude" (claude -p, sin herramientas; se guarda en Claude Code) ----------------
-let askProc = null;
-// ---- "Pregúntale a Claude": siempre Haiku (rápido y barato). Si Haiku ve que la pregunta se le
-// complica, contesta solo ESCALAR (no se muestra) y se repite la pregunta con Sonnet.
+// ---------------- "Pregúntale a Gemini" (API directa de Gemini con streaming) ----------------
 const ASK_SYSTEM = 'Respondes desde un notch de escritorio: en español, breve y directo (máx. ~120 palabras), sin tablas ni encabezados.';
-const ESCALATE = 'ESCALAR';
-// Al seguir una conversación el CLI reutiliza el prompt de sistema del primer turno (aunque cambie el
-// modelo), así que la regla es una sola y depende del modelo que esté respondiendo.
-const ESCALATE_RULE = `Regla de modelos. Si eres Claude Haiku: cuando la pregunta requiera razonamiento de varios pasos, matemáticas o lógica no triviales, escribir o depurar código que no sea trivial, un análisis o comparación a fondo, o conocimiento muy especializado en el que podrías equivocarte, NO la respondas: contesta exactamente "${ESCALATE}" y nada más; todo lo demás (dudas rápidas, definiciones, traducciones, conversiones, recomendaciones sencillas, charla) lo respondes tú. Si eres Claude Sonnet o cualquier otro modelo: responde SIEMPRE a la pregunta y nunca contestes "${ESCALATE}".`;
-const MODEL_NAMES = { haiku: 'Haiku', sonnet: 'Sonnet' };
-// Cada conversación del notch se guarda como una sesión de Claude Code en la carpeta "Notch"
-// (así sale como proyecto "Notch" en Claude y en `claude --resume`). Cada pregunta continúa la
-// sesión con una copia nueva (--fork-session) y se borra la anterior: así un intento de Haiku
-// que pasa a Sonnet no deja rastro y solo queda una sesión por conversación.
-const ASK_DIR = path.join(app.getPath('userData'), 'Notch');
-const CLAUDE_PROJECTS = path.join(os.homedir(), '.claude', 'projects');
-let askSession = null;        // sesión que tiene la conversación actual
-const askOwned = new Set();   // sesiones creadas por el notch (las únicas que puede borrar)
-const askImported = new Set(); // ya pasadas a la app de Claude: no se tocan
-function dropAskSession(id) {
-  if (!id || !askOwned.has(id) || askImported.has(id)) return;
-  askOwned.delete(id);
-  // Si ya está en la app de Claude (p. ej. importada a mano) no se toca
-  if (desktopSessionFor(id)) { askImported.add(id); return; }
-  try {
-    for (const d of fs.readdirSync(CLAUDE_PROJECTS)) {
-      const f = path.join(CLAUDE_PROJECTS, d, `${id}.jsonl`);
-      if (fs.existsSync(f)) { fs.rmSync(f, { force: true }); fs.rmSync(path.join(CLAUDE_PROJECTS, d, id), { recursive: true, force: true }); }
-    }
-  } catch (e) { log('claude-ask: no pude borrar la copia', id, e.message); }
+let askHistory = [];
+let askAbort = null;
+
+function geminiApiKey() {
+  if (config.geminiApiKey) return String(config.geminiApiKey).trim();
+  const prov = Array.isArray(config.aiProviders) && config.aiProviders.find((p) => p && p.id === 'gemini');
+  if (prov && prov.apiKey) return String(prov.apiKey).trim();
+  return String(process.env.GEMINI_API_KEY || '').trim();
 }
-ipcMain.handle('claude-ask', async (_e, { question }) => {
+function geminiModelId() {
+  if (config.geminiModel) return String(config.geminiModel).trim();
+  const prov = Array.isArray(config.aiProviders) && config.aiProviders.find((p) => p && p.id === 'gemini');
+  if (prov && prov.model) return String(prov.model).trim();
+  return 'gemini-4-hydrogen';
+}
+function geminiModelLabel(id) {
+  return String(id || 'gemini-4-hydrogen')
+    .replace(/^models\//, '')
+    .split('-')
+    .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ''))
+    .join(' ');
+}
+
+ipcMain.handle('ai-ask', async (_e, { question }) => {
   question = String(question || '').trim().slice(0, 4000);
   if (!question) return { ok: false, text: '' };
-  const base = askSession;
-  // Título de la sesión en Claude: la primera pregunta de la conversación
-  const title = (base && askTitles.get(base)) || askTitleFrom(question);
-  let r = await askClaude(question, 'haiku', base, title);
-  if (r.escalate) {
-    log('claude-ask: Haiku lo pasa a Sonnet');
-    send('claude-ask-model', MODEL_NAMES.sonnet);
-    r = await askClaude(question, 'sonnet', base, title);
-  }
-  if (r.ok && r.session) {
-    // Si mientras tanto se empezó otra conversación, esta respuesta queda en su propia sesión
-    if (askSession === base) { askSession = r.session; dropAskSession(base); }
-  }
-  delete r.session;
-  return r;
-});
-// Nueva conversación: la anterior se queda guardada tal cual
-ipcMain.handle('claude-ask-reset', () => { askSession = null; return true; });
-// Abre la conversación en la app de Claude (la importa) y el notch empieza una nueva
-ipcMain.handle('claude-ask-open', async () => {
-  if (!askSession) return false;
-  const id = askSession;
-  askImported.add(id); askSession = null;
-  log('claude-ask: abro en Claude', id);
-  try { handForegroundToLaunch(); } catch {}
-  await shell.openExternal(`claude://resume?session=${id}`);
-  return true;
-});
-const askTitles = new Map(); // sesión -> título (las copias de una conversación heredan el suyo)
-function askTitleFrom(q) {
-  const t = q.replace(/\s+/g, ' ').trim();
-  return t.length > 60 ? `${t.slice(0, 57).trimEnd()}…` : t;
-}
-const askClaude = (question, model, base, title) => new Promise((resolve) => {
-  const exe = config.claudeCli || path.join(os.homedir(), '.local', 'bin', 'claude.exe');
-  if (!fs.existsSync(exe)) return resolve({ ok: false, text: `No encuentro el CLI de Claude en ${exe}. Pon su ruta en "claudeCli" de config.json.` });
-  if (askProc) { try { askProc.kill(); } catch {} }
-  try { fs.mkdirSync(ASK_DIR, { recursive: true }); } catch {}
-  const haiku = model === 'haiku';
-  const id = crypto.randomUUID(); askOwned.add(id);
-  if (title) askTitles.set(id, title);
-  const args = ['-p', '--model', model, '--output-format', 'text', '--tools', '', '--session-id', id,
-    ...(title ? ['--name', title] : []),
-    ...(base ? ['--resume', base, '--fork-session'] : []),
-    '--append-system-prompt', `${ASK_SYSTEM}\n\n${ESCALATE_RULE}`];
-  log('claude-ask', model, question.length, 'caracteres', base ? '(sigue la conversación)' : '(nueva)');
-  let out = '', err = '';
-  // Con Haiku no se enseña nada hasta saber que no empieza por ESCALAR
-  const mayEscalate = () => haiku && ESCALATE.startsWith(out.trim().toUpperCase().slice(0, ESCALATE.length));
-  const p = askProc = spawn(exe, args, { cwd: ASK_DIR, windowsHide: true, env: { ...process.env, AKITA_NOTCH_CHILD: '1' } });
-  const timer = setTimeout(() => { try { p.kill(); } catch {} }, 120e3);
-  p.stdout.on('data', (d) => { out += d; if (!mayEscalate()) send('claude-ask-chunk', out); });
-  p.stderr.on('data', (d) => { err += d; });
-  p.on('error', (e) => { clearTimeout(timer); dropAskSession(id); resolve({ ok: false, text: e.message }); });
-  p.on('close', (code) => {
-    clearTimeout(timer); if (askProc === p) askProc = null;
-    log('claude-ask fin', model, code, out.length);
-    const msg = (out || err || `Claude terminó con código ${code}`).trim();
-    const fail = (r) => { dropAskSession(id); resolve(r); };
-    // Sesión del CLI caducada: se avisa en claro y el notch ofrece un botón para iniciar sesión
-    if (code !== 0 && /authenticat|oauth|not logged in|\/login|log in/i.test(msg)) {
-      return fail({ ok: false, auth: true, text: 'El CLI de Claude Code no tiene la sesión iniciada (caducó). Inicia sesión y vuelve a preguntar.' });
+  const apiKey = geminiApiKey();
+  if (!apiKey) return { ok: false, text: 'Falta la clave de API de Gemini en config.json (geminiApiKey o aiProviders).' };
+  const model = geminiModelId().replace(/^models\//, '');
+  const label = geminiModelLabel(model);
+  const thinking = String(config.geminiThinking || 'low').trim().toLowerCase();
+  if (askAbort) { try { askAbort.abort(); } catch {} }
+  const ac = askAbort = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 60e3);
+  const contents = [...askHistory, { role: 'user', parts: [{ text: question }] }];
+  const generationConfig = { maxOutputTokens: 1024 };
+  if (['low', 'medium', 'high', 'xhigh'].includes(thinking)) generationConfig.thinkingConfig = { thinkingLevel: thinking };
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
+  log('ai-ask', model, question.length, 'caracteres', askHistory.length ? `(turno ${askHistory.length / 2 + 1})` : '(nueva)');
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: ASK_SYSTEM }] },
+        contents,
+        generationConfig,
+      }),
+      signal: ac.signal,
+    });
+    if (!res.ok) {
+      let msg = `Gemini devolvió HTTP ${res.status}`;
+      try { const j = await res.json(); if (j && j.error && j.error.message) msg = j.error.message; } catch {}
+      log('ai-ask error', res.status, msg.slice(0, 200));
+      return { ok: false, model: label, text: msg.slice(0, 500) };
     }
-    if (code === 0 && new RegExp(`^\\W*${ESCALATE}\\W*$`, 'i').test(out.trim())) {
-      return fail(haiku ? { escalate: true } : { ok: false, text: 'Sonnet no ha querido responder; vuelve a preguntar.' });
-    }
-    if (code !== 0) return fail({ ok: false, text: msg.slice(0, 800) });
-    resolve({ ok: true, text: out.trim(), model: MODEL_NAMES[model], session: id });
-  });
-  p.stdin.end(question);
-});
-// (Se probó meterlas solas en una sección "Notch" de Claude: la app no lo permite con ella abierta.)
-try { fs.rmSync(path.join(app.getPath('userData'), 'notch-section-pending.json'), { force: true }); } catch {}
-
-// Abre una terminal con "claude auth login" (el inicio de sesión se hace en el navegador)
-ipcMain.on('claude-login', () => {
-  const exe = config.claudeCli || path.join(os.homedir(), '.local', 'bin', 'claude.exe');
-  if (!fs.existsSync(exe)) return;
-  handForegroundToLaunch();
-  spawn('cmd.exe', ['/c', 'start', '"Claude Code - iniciar sesión"', 'cmd', '/k', `"${exe}" auth login`], { detached: true, stdio: 'ignore', windowsVerbatimArguments: true }).unref();
-});
-ipcMain.handle('claude-sessions', () => [...sessions.values()]);
-// Clic en una sesión: traer al frente la ventana donde corre (terminal, VS Code, app de Claude…).
-// Igual que con la bandeja: el notch se pone delante un instante y el helper (hijo suyo) cede el foco.
-// Sesiones de la app de escritorio de Claude: cada una guarda su id de Claude Code (cliSessionId)
-// junto al id propio (local_...) que acepta el enlace claude://code/continue?session=local_...
-function desktopSessionFor(cliId) {
-  const roots = [];
-  const la = process.env.LOCALAPPDATA, ra = process.env.APPDATA;
-  try { for (const d of fs.readdirSync(path.join(la, 'Claude-Data'))) roots.push(path.join(la, 'Claude-Data', d, 'claude-code-sessions')); } catch {}
-  if (ra) roots.push(path.join(ra, 'Claude', 'claude-code-sessions'));
-  const walk = (dir, depth) => {
-    let ents; try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return null; }
-    for (const e of ents) {
-      const f = path.join(dir, e.name);
-      if (e.isDirectory() && depth < 3) { const r = walk(f, depth + 1); if (r) return r; }
-      else if (e.isFile() && /^local_[\w-]+\.json$/.test(e.name)) {
-        let txt; try { txt = fs.readFileSync(f, 'utf8'); } catch { continue; }
-        if (!txt.includes(cliId)) continue; // lectura rápida antes de parsear
+    let out = '', buf = '';
+    const reader = res.body.getReader();
+    const dec = new TextDecoder('utf-8');
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
         try {
-          const d = JSON.parse(txt);
-          if (!d.isArchived && (d.cliSessionId === cliId || d.lastAssistantCliSessionId === cliId) && /^local_[A-Za-z0-9-]{1,64}$/.test(d.sessionId)) return d.sessionId;
+          const j = JSON.parse(payload);
+          const parts = j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts;
+          if (!Array.isArray(parts)) continue;
+          let added = false;
+          for (const p of parts) {
+            if (p && !p.thought && typeof p.text === 'string' && p.text) { out += p.text; added = true; }
+          }
+          if (added) send('ai-ask-chunk', out);
         } catch {}
       }
     }
-    return null;
-  };
-  for (const r of roots) { const hit = walk(r, 0); if (hit) return hit; }
-  return null;
-}
-ipcMain.on('claude-focus', (_e, id) => {
-  const s = sessions.get(id);
-  if (!s) return;
-  // 1) Sesión de la app de Claude: abre esa conversación exacta
-  const local = /^[0-9a-f-]{36}$/i.test(id) ? desktopSessionFor(id) : null;
-  if (local) {
-    log('claude-focus: app', local);
-    handForegroundToLaunch(); // la app puede ponerse delante sin que asome la barra de tareas
-    shell.openExternal(`claude://code/continue?session=${local}`);
-    return;
+    const text = out.trim();
+    if (!text) return { ok: false, model: label, text: 'Gemini no devolvió texto.' };
+    askHistory.push({ role: 'user', parts: [{ text: question }] }, { role: 'model', parts: [{ text }] });
+    if (askHistory.length > 20) askHistory = askHistory.slice(-20);
+    log('ai-ask fin', model, text.length);
+    return { ok: true, model: label, text };
+  } catch (e) {
+    const aborted = ac.signal.aborted;
+    log('ai-ask fallo', aborted ? 'abortado' : e.message);
+    return { ok: false, model: label, text: aborted ? 'Petición cancelada o agotó el tiempo de espera.' : e.message };
+  } finally {
+    clearTimeout(timer);
+    if (askAbort === ac) askAbort = null;
   }
-  // 2) Terminal / VS Code: se trae al frente su ventana
-  if (!s.pid) { log('claude-focus: sin proceso para', String(id).slice(0, 8)); return; }
-  const wasFocusable = win.isFocusable();
-  if (!wasFocusable) setFocusableSafe(true);
-  takeForeground();
-  setTimeout(() => helperCmd({ cmd: 'focuspid', pid: s.pid }), 60);
-  if (!wasFocusable) setTimeout(() => { if (!hold) releaseFocus(); }, 1200);
 });
-ipcMain.on('claude-dismiss', (_e, id) => { const s = sessions.get(id); if (s && s.status === 'done') { s.status = 'idle'; send('claude', [...sessions.values()]); } });
+
+ipcMain.handle('ai-ask-reset', () => {
+  if (askAbort) { try { askAbort.abort(); } catch {} askAbort = null; }
+  askHistory = [];
+  return true;
+});
+
+// ---------------- IA Local (llama-server / Qwen4) ----------------
+let llamaProc = null;
+let llamaWanted = false;
+let llamaError = '';
+let llamaPrev = null;
+let llamaSlotPrev = null;
+let llamaLast = { prefillTokS: 0, genTokS: 0, promptTok: 0, genTok: 0, reusedTok: 0 };
+const llamaHist = { prefill: new Array(24).fill(0), gen: new Array(24).fill(0) };
+
+function localAiCfg() {
+  const c = config.localAi || {};
+  const models = Array.isArray(c.models) ? c.models.filter((m) => m && m.id && m.name) : [];
+  const selected = (models.find((m) => m.id === c.selected) || models[0] || {}).id || '';
+  return {
+    host: c.host || '127.0.0.1',
+    port: Number(c.port) || 8080,
+    serverExe: c.serverExe || path.join(process.env.LOCALAPPDATA || '', 'Programs', 'llama-cpp', 'llama-server.exe'),
+    selected,
+    models,
+  };
+}
+function saveLocalAiSelected(id) {
+  config.localAi = { ...(config.localAi || {}), selected: id };
+  const file = path.join(__dirname, 'config.json');
+  try {
+    let user = {};
+    try { user = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { if (fs.existsSync(file)) return; }
+    user.localAi = { ...(user.localAi || {}), selected: id };
+    fs.writeFileSync(file, JSON.stringify(user, null, 2));
+  } catch (e) { log('localAi config', e.message); }
+}
+function httpGetLocal(host, port, pathname, timeout = 1200) {
+  return new Promise((resolve) => {
+    const req = http.request({ host, port, path: pathname, method: 'GET', timeout }, (res) => {
+      let data = '';
+      res.on('data', (c) => { data += c; });
+      res.on('end', () => resolve({ status: res.statusCode || 0, body: data }));
+    });
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+    req.on('error', () => resolve(null));
+    req.end();
+  });
+}
+function parseProm(txt) {
+  const out = {};
+  for (const line of String(txt || '').split(/\r?\n/)) {
+    if (!line || line[0] === '#') continue;
+    const m = line.match(/^([a-zA-Z0-9_:]+)(?:\{[^}]*\})?\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)/);
+    if (m) out[m[1]] = (out[m[1]] || 0) + Number(m[2]);
+  }
+  return out;
+}
+let gpuCache = { t: 0, data: null };
+function readGpuVram() {
+  if (Date.now() - gpuCache.t < 1500) return Promise.resolve(gpuCache.data);
+  return new Promise((resolve) => {
+    execFile('nvidia-smi', ['--query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'], { windowsHide: true, timeout: 1500 }, (err, out) => {
+      if (err || !out) return resolve(gpuCache.data);
+      const parts = String(out).trim().split('\n')[0].split(',').map((s) => s.trim());
+      if (parts.length < 5) return resolve(gpuCache.data);
+      const util = Number(parts[1]), temp = Number(parts[2]), used = Number(parts[3]), total = Number(parts[4]);
+      if (!Number.isFinite(used)) return resolve(gpuCache.data);
+      const data = {
+        name: parts[0],
+        util: Number.isFinite(util) ? Math.round(util) : null,
+        temp: Number.isFinite(temp) ? Math.round(temp) : null,
+        usedGb: Math.round((used / 1024) * 10) / 10,
+        totalGb: Math.round((total / 1024) * 10) / 10,
+      };
+      gpuCache = { t: Date.now(), data };
+      resolve(data);
+    });
+  });
+}
+async function getLocalAiStatus() {
+  const cfg = localAiCfg();
+  const [health, gpu] = await Promise.all([
+    httpGetLocal(cfg.host, cfg.port, '/health', 900),
+    readGpuVram(),
+  ]);
+  let state = 'unloaded';
+  if (health) {
+    if (health.status === 200) state = 'loaded';
+    else if (health.status === 503) state = 'loading';
+    else state = 'loaded';
+  } else if (llamaProc) {
+    state = 'loading';
+  } else if (llamaError) {
+    state = 'error';
+  }
+
+  let prefillTokS = 0, genTokS = 0, promptTok = 0, genTok = 0, reusedTok = 0, activeModelName = '', processing = false;
+  if (state === 'loaded') {
+    const [metRes, slotRes, modRes] = await Promise.all([
+      httpGetLocal(cfg.host, cfg.port, '/metrics', 900),
+      httpGetLocal(cfg.host, cfg.port, '/slots', 900),
+      httpGetLocal(cfg.host, cfg.port, '/v1/models', 900),
+    ]);
+    if (modRes && modRes.status === 200) {
+      try {
+        const mj = JSON.parse(modRes.body);
+        const mid = mj.data && mj.data[0] && mj.data[0].id;
+        if (mid) activeModelName = path.basename(String(mid)).replace(/\.gguf$/i, '');
+      } catch {}
+    }
+    if (metRes && metRes.status === 200) {
+      const m = parseProm(metRes.body);
+      promptTok = Math.round(m['llamacpp:prompt_tokens_total'] || 0);
+      genTok = Math.round(m['llamacpp:predicted_tokens_total'] || 0);
+      const pSec = m['llamacpp:prompt_seconds_total'] || 0;
+      const gSec = m['llamacpp:predicted_seconds_total'] || 0;
+      const instP = m['llamacpp:prompt_tokens_seconds'] || 0;
+      const instG = m['llamacpp:tokens_predicted_seconds'] || 0;
+      if (llamaPrev) {
+        const dp = promptTok - llamaPrev.promptTok;
+        const dps = pSec - llamaPrev.pSec;
+        const dg = genTok - llamaPrev.genTok;
+        const dgs = gSec - llamaPrev.gSec;
+        prefillTokS = dps > 0.01 && dp > 0 ? dp / dps : (instP || (pSec > 0 ? promptTok / pSec : 0));
+        genTokS = dgs > 0.01 && dg > 0 ? dg / dgs : (instG || (gSec > 0 ? genTok / gSec : 0));
+      } else {
+        prefillTokS = instP || (pSec > 0 ? promptTok / pSec : 0);
+        genTokS = instG || (gSec > 0 ? genTok / gSec : 0);
+      }
+      llamaPrev = { promptTok, pSec, genTok, gSec };
+    }
+    if (slotRes && slotRes.status === 200) {
+      try {
+        const slots = JSON.parse(slotRes.body);
+        if (Array.isArray(slots) && slots.length) {
+          const sl = slots.find((x) => x && x.is_processing) || slots[0];
+          processing = !!sl.is_processing;
+          const nt = (sl && sl.next_token && sl.next_token[0]) || {};
+          const slotP = Number(sl.n_prompt_tokens || 0);
+          const slotProc = Number(sl.n_prompt_tokens_processed || 0);
+          const slotCache = Number(sl.n_prompt_tokens_cache || 0);
+          const slotDec = Number(nt.n_decoded || 0);
+          if (!promptTok && slotP) promptTok = slotP;
+          if (slotCache) reusedTok = slotCache;
+          if (!genTok && slotDec) genTok = slotDec;
+          const nowMs = Date.now();
+          if (llamaSlotPrev && llamaSlotPrev.task === sl.id_task) {
+            const dt = (nowMs - llamaSlotPrev.t) / 1000;
+            if (dt > 0.15) {
+              const dProc = slotProc - llamaSlotPrev.proc;
+              const dDec = slotDec - llamaSlotPrev.dec;
+              if (!prefillTokS && dProc > 0) prefillTokS = dProc / dt;
+              if (!genTokS && dDec > 0) genTokS = dDec / dt;
+            }
+          }
+          llamaSlotPrev = { task: sl.id_task, proc: slotProc, dec: slotDec, t: nowMs };
+          if (sl.timings) {
+            if (!prefillTokS && sl.timings.prompt_per_second) prefillTokS = sl.timings.prompt_per_second;
+            if (!genTokS && sl.timings.predicted_per_second) genTokS = sl.timings.predicted_per_second;
+          }
+        }
+      } catch {}
+    }
+    if (prefillTokS > 0) llamaLast.prefillTokS = prefillTokS;
+    if (genTokS > 0) llamaLast.genTokS = genTokS;
+    if (promptTok > 0) llamaLast.promptTok = promptTok;
+    if (reusedTok > 0) llamaLast.reusedTok = reusedTok;
+    if (genTok > 0) llamaLast.genTok = genTok;
+    if (!prefillTokS && !processing && llamaLast.prefillTokS) prefillTokS = llamaLast.prefillTokS;
+    if (!genTokS && !processing && llamaLast.genTokS) genTokS = llamaLast.genTokS;
+    if (!promptTok && llamaLast.promptTok) promptTok = llamaLast.promptTok;
+    if (!reusedTok && llamaLast.reusedTok) reusedTok = llamaLast.reusedTok;
+    if (!genTok && llamaLast.genTok) genTok = llamaLast.genTok;
+
+    llamaHist.prefill.push(Math.round((processing ? prefillTokS : 0) * 10) / 10);
+    llamaHist.gen.push(Math.round((processing ? genTokS : 0) * 10) / 10);
+    if (llamaHist.prefill.length > 24) llamaHist.prefill.shift();
+    if (llamaHist.gen.length > 24) llamaHist.gen.shift();
+  } else if (state === 'unloaded') {
+    llamaPrev = null;
+    llamaSlotPrev = null;
+    llamaLast = { prefillTokS: 0, genTokS: 0, promptTok: 0, genTok: 0, reusedTok: 0 };
+  }
+
+  const sel = cfg.models.find((m) => m.id === cfg.selected) || null;
+  return {
+    state,
+    error: state === 'error' ? llamaError : '',
+    selected: cfg.selected,
+    models: cfg.models.map((m) => ({ id: m.id, name: m.name, exists: !!(m.model && fs.existsSync(m.model)) })),
+    activeName: (sel && sel.name) || activeModelName || 'Qwen4',
+    apiDisplay: `${cfg.host}:${cfg.port}/v1`,
+    apiUrl: `http://${cfg.host}:${cfg.port}/v1`,
+    gpu,
+    prefill: {
+      tokS: Math.round(prefillTokS * 10) / 10,
+      total: promptTok,
+      reused: reusedTok,
+      history: llamaHist.prefill,
+    },
+    gen: {
+      tokS: Math.round(genTokS * 10) / 10,
+      total: genTok,
+      history: llamaHist.gen,
+    },
+  };
+}
+function stopLocalAi(onlyExternal = false) {
+  llamaWanted = false;
+  llamaError = '';
+  llamaPrev = null;
+  llamaSlotPrev = null;
+  const p = llamaProc;
+  if (!onlyExternal) {
+    llamaProc = null;
+    if (p && !p.killed) { try { p.kill(); } catch {} }
+  }
+  const cfg = localAiCfg();
+  const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  try {
+    execFileSync(ps, ['-NoProfile', '-Command', `Get-CimInstance Win32_Process -Filter "Name='llama-server.exe'" | Where-Object { $_.CommandLine -like '*${cfg.port}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`], { windowsHide: true, timeout: 3000 });
+  } catch {}
+}
+function startLocalAi(modelId) {
+  const cfg = localAiCfg();
+  if (modelId) {
+    saveLocalAiSelected(modelId);
+    cfg.selected = modelId;
+  }
+  const m = cfg.models.find((x) => x.id === cfg.selected) || cfg.models[0];
+  if (!m || !m.model) { llamaError = 'No hay ningún modelo configurado en localAi.models.'; return getLocalAiStatus(); }
+  if (!fs.existsSync(m.model)) { llamaError = `No encuentro el GGUF: ${m.model}`; return getLocalAiStatus(); }
+  if (!fs.existsSync(cfg.serverExe)) { llamaError = `No encuentro llama-server.exe en ${cfg.serverExe}`; return getLocalAiStatus(); }
+  stopLocalAi();
+  llamaWanted = true;
+  llamaError = '';
+  llamaHist.prefill.fill(0);
+  llamaHist.gen.fill(0);
+  const args = [
+    '-m', m.model,
+    '--host', cfg.host,
+    '--port', String(cfg.port),
+    '--metrics',
+    '--slots',
+    ...(m.draft && fs.existsSync(m.draft) ? ['--model-draft', m.draft] : []),
+    ...(Array.isArray(m.args) ? m.args.map(String) : []),
+  ];
+  log('local-ai arranca', m.name, cfg.port);
+  const p = llamaProc = spawn(cfg.serverExe, args, { cwd: path.dirname(cfg.serverExe), windowsHide: true });
+  let errTail = '';
+  p.stderr.on('data', (d) => { errTail = (errTail + d.toString()).slice(-800); });
+  p.on('error', (e) => {
+    if (llamaProc === p) llamaProc = null;
+    llamaError = e.message;
+    log('local-ai error', e.message);
+  });
+  p.on('exit', (code) => {
+    if (llamaProc === p) llamaProc = null;
+    if (llamaWanted && code !== 0 && code !== null) {
+      llamaError = errTail.trim().split(/\r?\n/).pop() || `llama-server salió con código ${code}`;
+      log('local-ai salió', code, llamaError);
+    }
+    llamaWanted = false;
+  });
+  return getLocalAiStatus();
+}
+ipcMain.handle('local-ai-status', () => getLocalAiStatus());
+ipcMain.handle('local-ai-start', (_e, modelId) => startLocalAi(modelId));
+ipcMain.handle('local-ai-stop', () => { stopLocalAi(); return getLocalAiStatus(); });
+ipcMain.handle('local-ai-select', async (_e, modelId) => {
+  saveLocalAiSelected(modelId);
+  const st = await getLocalAiStatus();
+  if (st.state === 'loaded' || st.state === 'loading') return startLocalAi(modelId);
+  return st;
+});
+ipcMain.handle('local-ai-copy', () => {
+  const cfg = localAiCfg();
+  clipboard.writeText(`http://${cfg.host}:${cfg.port}/v1`);
+  return true;
+});
+// Monitor ligero en segundo plano: registra tok/s y sparklines mientras Qwen4 responde en T3 Code
+// incluso con el panel del notch cerrado, para tener los datos listos al abrir Alt+Q.
+let llamaTick = 0;
+setInterval(async () => {
+  llamaTick++;
+  if (!panelOpen && llamaTick % 3 !== 0 && !llamaSlotPrev) return;
+  try {
+    const cfg = localAiCfg();
+    const h = await httpGetLocal(cfg.host, cfg.port, '/health', 600);
+    if (h && h.status === 200) await getLocalAiStatus();
+  } catch {}
+}, 1000);
 ipcMain.handle('open-folder', (_e, i) => { const f = config.folders[i]; if (f) shell.openPath(expand(f.path)); });
 ipcMain.handle('open-uri', (_e, uri) => {
   const allowed = /^(ms-settings:|ms-screenclip:)/;
@@ -1051,102 +1176,6 @@ function refreshLauncherIndex() {
   searchCmd({ cmd: 'apps' });
 }
 
-// Conversaciones de la app de Claude (pestaña Code) para buscarlas con "@" en el buscador
-let convCache = { t: 0, list: [] };
-const convFiles = new Map(); // id de la app -> su ficha (para mandarle mensajes)
-function claudeConversations() {
-  if (Date.now() - convCache.t < 10e3) return convCache.list;
-  const roots = [];
-  const la = process.env.LOCALAPPDATA, ra = process.env.APPDATA;
-  try { for (const d of fs.readdirSync(path.join(la, 'Claude-Data'))) roots.push(path.join(la, 'Claude-Data', d, 'claude-code-sessions')); } catch {}
-  if (ra) roots.push(path.join(ra, 'Claude', 'claude-code-sessions'));
-  const list = []; const seen = new Set();
-  const walk = (dir, depth) => {
-    let ents; try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const e of ents) {
-      const f = path.join(dir, e.name);
-      if (e.isDirectory() && depth < 3) walk(f, depth + 1);
-      else if (e.isFile() && /^local_[\w-]+\.json$/.test(e.name)) {
-        try {
-          const d = JSON.parse(fs.readFileSync(f, 'utf8'));
-          if (d.isArchived || !/^local_[A-Za-z0-9-]{1,64}$/.test(d.sessionId) || seen.has(d.sessionId)) continue;
-          seen.add(d.sessionId); convFiles.set(d.sessionId, f);
-          const project = d.cwd ? path.basename(d.cwd) : '';
-          list.push({ id: d.sessionId, title: String(d.title || project || 'Sin título').slice(0, 120), project, t: d.lastActivityAt || d.createdAt || 0 });
-        } catch {}
-      }
-    }
-  };
-  for (const r of roots) walk(r, 0);
-  list.sort((x, y) => y.t - x.t);
-  convCache = { t: Date.now(), list };
-  return list;
-}
-ipcMain.handle('claude-conversations', () => claudeConversations());
-// Mandar un mensaje a una conversación de la app ("@título mensaje" en el buscador). La app no tiene forma
-// de recibirlo desde fuera, así que se usa el CLI sobre la misma sesión (claude -p --resume), con el modelo
-// y el modo de permisos de esa conversación. Lo que haga sale en la pestaña de Claude del notch (hooks).
-const convSending = new Set();
-const convLastDone = new Map(); // sesión -> cuándo terminó el último envío del notch (su escritura no cuenta como "trabajando")
-// Procesos de Claude que tienen esa sesión abierta. La app deja uno en reposo por cada conversación que has
-// abierto (su CLI con --input-format stream-json); los demás son terminales tuyas.
-const convProcs = (cliId) => new Promise((ok) => {
-  const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const cmd = `@(Get-CimInstance Win32_Process -Filter "Name='claude.exe'" | Where-Object { $_.CommandLine -like '*${cliId}*' } | ForEach-Object { [pscustomobject]@{ pid = $_.ProcessId; app = ($_.CommandLine -like '*--input-format*stream-json*' -and $_.CommandLine -like '*Claude-Data*') } }) | ConvertTo-Json -Compress`;
-  execFile(ps, ['-NoProfile', '-Command', cmd], { windowsHide: true, timeout: 10e3 }, (err, out) => {
-    if (err) return ok(null);
-    try { const j = JSON.parse(String(out).trim() || '[]'); ok(Array.isArray(j) ? j : [j]); } catch { ok([]); }
-  });
-});
-function transcriptOf(cliId) {
-  const base = path.join(os.homedir(), '.claude', 'projects');
-  try { for (const d of fs.readdirSync(base)) { const f = path.join(base, d, `${cliId}.jsonl`); if (fs.existsSync(f)) return f; } } catch {}
-  return null;
-}
-ipcMain.handle('claude-conv-send', async (_e, { id, text }) => {
-  text = String(text || '').trim().slice(0, 8000);
-  if (!/^local_[A-Za-z0-9-]{1,64}$/.test(String(id)) || !text) return { ok: false, text: 'Escribe el mensaje.' };
-  claudeConversations();
-  let d; try { d = JSON.parse(fs.readFileSync(convFiles.get(id), 'utf8')); } catch { return { ok: false, text: 'No encuentro esa conversación.' }; }
-  const cli = d.lastAssistantCliSessionId || d.cliSessionId;
-  if (!/^[0-9a-f-]{36}$/i.test(String(cli || ''))) return { ok: false, text: 'Esa conversación no se puede continuar desde fuera.' };
-  if (!d.cwd || !fs.existsSync(d.cwd)) return { ok: false, text: 'Ya no existe la carpeta de esa conversación.' };
-  const tr = transcriptOf(cli);
-  if (!tr) return { ok: false, text: 'No encuentro el historial de esa conversación.' };
-  // Trabajando = un envío del notch en marcha, o su historial cambió hace nada
-  let mtime = 0; try { mtime = fs.statSync(tr).mtimeMs; } catch {}
-  const ours = mtime <= (convLastDone.get(cli) || 0) + 2000; // lo último que se escribió fue la respuesta a nuestro mensaje
-  if (convSending.has(cli) || (!ours && Date.now() - mtime < 20e3)) return { ok: false, busy: true, text: 'Claude está trabajando ahora mismo en esa conversación. Enter para abrirla.' };
-  const procs = await convProcs(cli);
-  if (procs === null) return { ok: false, text: 'No pude comprobar si esa conversación está en uso.' };
-  if (procs.some((p) => !p.app)) return { ok: false, busy: true, text: 'Esa conversación está abierta en una terminal. Enter para abrirla en Claude.' };
-  // La app la tiene abierta en reposo: se cierra ese proceso para que, al volver a ella, la app la recargue
-  // del disco con este mensaje incluido (si no, seguiría con la versión de antes en memoria)
-  for (const p of procs) { try { process.kill(p.pid); log('mensaje a conversación: cierro el proceso en reposo de la app', p.pid); } catch {} }
-  const exe = config.claudeCli || path.join(os.homedir(), '.local', 'bin', 'claude.exe');
-  if (!fs.existsSync(exe)) return { ok: false, text: 'No encuentro el CLI de Claude.' };
-  const args = ['-p', '--resume', cli, '--output-format', 'text'];
-  if (/^claude-[\w.-]+$/.test(String(d.model || ''))) args.push('--model', d.model);
-  if (['default', 'acceptEdits', 'plan', 'auto', 'bypassPermissions'].includes(d.permissionMode)) args.push('--permission-mode', d.permissionMode);
-  log('mensaje a conversación', id, d.model || '', d.permissionMode || '', text.length, 'caracteres');
-  convSending.add(cli);
-  // Sin AKITA_NOTCH_CHILD: así sus avisos (trabajando, permisos, terminado) llegan al notch
-  const p = spawn(exe, args, { cwd: d.cwd, windowsHide: true });
-  let err = '', reply = '';
-  p.stdout.on('data', (x) => { reply += x; });
-  p.stderr.on('data', (x) => { err += x; });
-  const done = (code, why) => {
-    if (!convSending.delete(cli)) return;
-    convLastDone.set(cli, Date.now());
-    log('mensaje a conversación fin', id, code, why || String(err).trim().slice(0, 200));
-    if (code === 0) send('conv-send-done', { id, title: d.title || path.basename(d.cwd), text: reply.trim().slice(0, 700) });
-    else send('conv-send-failed', { id, title: d.title || path.basename(d.cwd), text: /authenticat|oauth|log in|\/login/i.test(err) ? 'el CLI no tiene la sesión iniciada' : String(why || err).trim().slice(0, 160) || `código ${code}` });
-  };
-  p.on('error', (e) => done(-1, e.message));
-  p.on('close', (code) => done(code));
-  p.stdin.end(text);
-  return { ok: true };
-});
 ipcMain.handle('launcher-index', () => { touchSearcher(); return { ...launcherIndex, usage }; }); // se abre el buscador: ir arrancando
 ipcMain.handle('launcher-files', (_e, q) => new Promise((resolve) => {
   q = String(q || '').trim().slice(0, 100);
@@ -1169,8 +1198,6 @@ ipcMain.handle('launcher-open', (_e, it) => {
     shell.openExternal(`steam://rungameid/${it.id}`);
   } else if (it.type === 'file' && typeof it.path === 'string') {
     shell.openPath(it.path);
-  } else if (it.type === 'conv' && /^local_[A-Za-z0-9-]{1,64}$/.test(String(it.id))) {
-    shell.openExternal(`claude://code/continue?session=${it.id}`);
   } else return false;
   return true;
 });
@@ -1185,7 +1212,7 @@ function registerLauncherHotkey() {
     });
     log('atajo del buscador', key, ok ? 'activo' : 'NO DISPONIBLE (lo usa otra app)');
   } catch (e) { log('atajo del buscador no válido:', key, e.message); }
-  // Atajo para preguntar a la IA: abre el apartado de Claude con el cursor en "Pregúntale a…"
+  // Atajo para preguntar a Gemini: abre la pestaña de Gemini con el cursor en el cuadro de pregunta
   const ask = config.askHotkey;
   if (ask && ask !== key) {
     try {
@@ -1203,7 +1230,6 @@ app.whenReady().then(() => {
   createWindow();
   startHelper();
   setTimeout(startNativeExtras, 4000);
-  startClaudeServer();
   registerLauncherHotkey();
   setTimeout(refreshLauncherIndex, 8000);
   setInterval(refreshLauncherIndex, 30 * 60 * 1000);
@@ -1211,7 +1237,8 @@ app.whenReady().then(() => {
 app.on('will-quit', () => { globalShortcut.unregisterAll(); if (searcher) searcher.stdin.end(); });
 app.on('before-quit', () => {
   app.isQuitting = true;
-  for (const p of pending.values()) p.resolve(null);
+  if (askAbort) { try { askAbort.abort(); } catch {} }
+  if (llamaProc) { try { llamaProc.kill(); } catch {} llamaProc = null; }
   if (helper) { helperCmd({ cmd: 'appbar', on: false }); helper.stdin.end(); }
 });
 app.on('window-all-closed', () => app.quit());

@@ -18,8 +18,7 @@
       <button class="bar-btn bar-media" id="barMedia" title="Reproducir / pausar"><img id="barArt" alt=""><span id="barMediaTxt"></span></button>
       <button class="bar-btn bar-stats" id="barStats" data-open-view="stats" title="Sistema"></button>
       <button class="bar-btn" id="barNet" data-open-view="stats" title="Red"></button>
-      <button class="bar-btn bar-usage" id="barUsage" title="Consumo de Claude" hidden></button>
-      <div class="bar-btn bar-usage bar-gemini" id="barGemini" hidden></div>
+      <button class="bar-btn bar-usage bar-gemini" id="barGemini" data-open-view="ai" hidden></button>
       <div class="bar-btn bar-mouse" id="barMouse" hidden></div>
       <div class="bar-tray" id="barTray"></div>
       <button class="bar-btn" id="barVol" title="Volumen (rueda para cambiar, clic para silenciar)"></button>
@@ -52,7 +51,7 @@
           <button class="tab" data-view="stats" title="Sistema"><i data-icon="cpu"></i></button>
           <button class="tab" data-view="tray" title="Bandeja del sistema"><i data-icon="grid"></i></button>
           <button class="tab" data-view="tasks" title="Tareas y recordatorios"><i data-icon="list"></i><span class="badge" id="taskBadge"></span></button>
-          <button class="tab" data-view="claude" title="Claude Code"><i data-icon="claude"></i><span class="badge" id="ccBadge"></span></button>
+          <button class="tab tab-gemini" data-view="ai" title="Pregúntale a Gemini (Alt+Q)"><i data-icon="gemini"></i></button>
         </nav>
         <button class="chip" id="langBtn" data-view="lang" title="Idioma del teclado"></button>
       </header>
@@ -60,13 +59,12 @@
       <!-- Inicio -->
       <!-- Buscador -->
       <section class="view" data-name="search">
-        <div class="ls-box"><i data-icon="search"></i><span class="ls-field"><span class="ls-ghost" id="lsGhost" aria-hidden="true"></span><input id="lsInput" placeholder="Buscar apps, juegos y archivos · @ conversaciones de Claude" autocomplete="off" spellcheck="false"></span><span class="ls-key" id="lsKey"></span></div>
+        <div class="ls-box"><i data-icon="search"></i><span class="ls-field"><input id="lsInput" placeholder="Buscar apps, juegos y archivos" autocomplete="off" spellcheck="false"></span><span class="ls-key" id="lsKey"></span></div>
         <div class="ls-list" id="lsList"></div>
-        <div class="ls-hint">&uarr;&darr; elegir &middot; Enter abrir &middot; @ conversación (Tab completa, luego escribe para enviarle) &middot; Ctrl+Enter carpeta &middot; Esc cerrar</div>
+        <div class="ls-hint">&uarr;&darr; elegir &middot; Enter abrir &middot; Ctrl+Enter carpeta &middot; Esc cerrar</div>
       </section>
 
       <section class="view" data-name="main">
-        <div class="perm-host" id="permMain"></div>
         <div class="grid">
           <div class="card media" id="mediaCard">
             <canvas id="bigViz" class="big-viz" width="400" height="120"></canvas>
@@ -158,21 +156,18 @@
         <div class="tray-hint">Clic: abrir · doble clic · clic derecho: menú de la app · <b>chincheta</b>: fijar el icono en la barra · <a href="#" id="trayRescan">¿Falta alguno? Actualizar</a></div>
       </section>
 
-      <!-- Claude Code -->
-      <section class="view" data-name="claude">
-        <div class="perm-host" id="permList"></div>
+      <!-- Gemini & IA Local -->
+      <section class="view" data-name="ai">
         <div class="ask">
           <div class="ask-log" id="askLog"></div>
           <form class="ask-form" id="askForm" autocomplete="off">
-            <i data-icon="claude"></i>
-            <input type="text" id="askText" placeholder="Pregúntale a Claude…" maxlength="4000">
-            <button type="button" class="icon-btn sm" id="askOpen" title="Abrir esta conversación en Claude" hidden><i data-icon="ext"></i></button>
+            <i data-icon="gemini"></i>
+            <input type="text" id="askText" placeholder="Pregúntale a Gemini 4 Hydrogen…" maxlength="4000">
             <button type="button" class="icon-btn sm" id="askClear" title="Nueva conversación"><i data-icon="restart"></i></button>
             <button type="submit" class="icon-btn add" title="Enviar"><i data-icon="send"></i></button>
           </form>
         </div>
-        <div class="conv-host" id="convHost"></div>
-        <div class="claude" id="claudeList"></div>
+        <div class="lai" id="localAi"></div>
       </section>
 
       <!-- Idioma -->

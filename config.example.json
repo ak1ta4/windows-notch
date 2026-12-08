@@ -34,5 +34,21 @@
   "barTrayPins": [],
   "rim": true,
   "rimStrength": 1,
-  "claudeCli": ""
+  "geminiModel": "gemini-4-hydrogen",
+  "geminiThinking": "low",
+  "geminiApiKey": "",
+  "localAi": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "selected": "qwen4-cyber",
+    "models": [
+      {
+        "id": "qwen4-cyber",
+        "name": "Qwen4 Cyber",
+        "model": "",
+        "draft": "",
+        "args": ["-ngl", "99", "-np", "1", "-c", "65536", "-fa", "on", "-ctk", "q4_0", "-ctv", "q4_0", "-t", "12", "--jinja", "--backend-sampling", "--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0", "-ncmoe", "32"]
+      }
+    ]
+  }
 }

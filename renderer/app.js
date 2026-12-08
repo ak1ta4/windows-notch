@@ -15,14 +15,11 @@ const S = {
   sys: { vol: 0, mute: false, mic: 0, micMute: false, lang: '', win: {} },
   layouts: [],
   tray: [],            // iconos de la bandeja del sistema
-  ask: [],             // conversación con Claude desde el notch
+  ask: [],             // conversación con Gemini desde el notch
   asking: false,
   media: null,
   thumbs: {},          // key -> dataURL
   artColor: null,
-  claude: [],
-  pending: [],         // permisos de Claude esperando respuesta
-  doneShownUntil: {},  // sessionId -> ts
   todos: [], todosOk: false, editTodo: null,
   remindAlerted: new Set(),
   remindShow: null,    // { text, until }
@@ -90,13 +87,11 @@ function setOpen(open) {
   island.classList.toggle('open', open);
   notch.panelOpen(open || !!S.pop);
   if (open) closePop();
-  if (open) S.archivePending = false; // se volvió a abrir antes de que acabase la respuesta: sigue la conversación
   if (!open) {
-    if (S.ask.length) archiveAsk();
     if (S.editTodo) cancelEdit();
     stopTyping();
     setView('main'); S.calOffset = 0; renderCalendar();
-  } else if (S.pending.length) setView('claude');
+  }
   resize();
 }
 function setView(v) {
@@ -108,7 +103,8 @@ function setView(v) {
   if (v === 'tasks') loadTodos();
   if (v === 'stats') loadStats();
   if (v === 'lang') renderLayouts();
-  if (v === 'search') { LS.focused = false; lsInput.value = ''; $('lsGhost').textContent = ''; LS.sel = 0; LS.files = []; LS.fileQ = ''; lsLoadIndex(); renderLS(); startTyping(lsInput); }
+  if (v === 'ai') pollLocalAi();
+  if (v === 'search') { LS.focused = false; lsInput.value = ''; LS.sel = 0; LS.files = []; LS.fileQ = ''; lsLoadIndex(); renderLS(); startTyping(lsInput); }
   resize();
 }
 
@@ -125,11 +121,7 @@ notch.onCollapse(() => { closePop(); setOpen(false); });
 document.addEventListener('mousedown', (e) => {
   if (S.pop && !e.target.closest('#pop, #barVol')) closePop();
 }, true);
-compact.addEventListener('click', (e) => {
-  if (e.target.closest('[data-perm]')) return;
-  // Mensaje de una sesión de Claude: abre esa conversación (los permisos y preguntas abren el panel)
-  const cc = e.target.closest('[data-cc-open]');
-  if (cc) { notch.claudeFocus(cc.dataset.ccOpen); return; }
+compact.addEventListener('click', () => {
   setOpen(true);
 });
 island.addEventListener('contextmenu', (e) => { e.preventDefault(); notch.contextMenu(); });
@@ -175,7 +167,7 @@ document.addEventListener('mousedown', (e) => {
   const inp = e.target.closest('input[type=text], input[type=datetime-local]');
   if (inp) startTyping(inp);
   // En el buscador, pulsar un resultado no debe soltar el foco: al soltarlo se cerraba antes del clic
-  else if (S.typing && !e.target.closest('.task-form, .quick-due, .due-picker, .task.editing, .ask-form, .q-card, .conv-form, [data-name=search]')) stopTyping();
+  else if (S.typing && !e.target.closest('.task-form, .quick-due, .due-picker, .task.editing, .ask-form, [data-name=search]')) stopTyping();
 });
 
 // ============ Reloj ============
@@ -409,13 +401,6 @@ function showHud() {
   renderCompact();
   clearTimeout(hudTimer); hudTimer = setTimeout(renderCompact, 1650);
 }
-function pickClaude() {
-  const now = Date.now();
-  const list = S.claude;
-  return list.find((s) => s.status === 'waiting')
-    || list.filter((s) => s.status === 'working').sort((a, b) => b.t - a.t)[0]
-    || list.find((s) => s.status === 'done' && (S.doneShownUntil[s.id] || 0) > now);
-}
 function nextReminder() {
   const now = Date.now();
   if (S.remindShow && S.remindShow.until > now) return { text: S.remindShow.text, due: true };
@@ -438,31 +423,16 @@ function renderCompact() {
     leftHtml = `<span class="c-icon muted-ico">${icon(S.sys.mute ? 'volx' : 'vol')}</span>`;
     rightMode = 'hud';
     right.insertAdjacentHTML('beforeend', `<div class="c-vol"><div class="vbar"><span style="width:${v * 100}%"></span></div>${Math.round(v * 100)}</div>`);
-  } else if (S.pending.length) {
-    const p = S.pending[0];
-    leftHtml = p.questions
-      ? `<div class="c-status perm"><span class="c-icon warn">${icon('claude')}</span><span class="txt"><b>${esc(p.project)}</b> · te pregunta: ${esc(p.questions[0].question)}</span>
-        <span class="mini-open">Ver</span></div>`
-      : `<div class="c-status perm"><span class="c-icon warn">${icon('shield')}</span><span class="txt"><b>${esc(p.project)}</b> · ${esc(p.verb)} ${esc(p.obj)}</span>
-      <button class="mini ok" data-perm="allow" data-id="${p.id}" title="Permitir">${icon('check')}</button>
-      <button class="mini no" data-perm="deny" data-id="${p.id}" title="Denegar">${icon('x')}</button></div>`;
   } else {
-    const cc = pickClaude();
     const rem = nextReminder();
-    if (cc && cc.status !== 'done') {
-      const ico = `<span class="dot ${cc.status}"></span>`;
-      const txt = cc.status === 'waiting' ? `<b>${esc(cc.project)}</b> · te necesita` : `<b>${esc(cc.verb)}</b> ${esc(cc.obj || cc.project)}`;
-      leftHtml = `<div class="c-status" data-cc-open="${esc(cc.id)}" title="Abrir en Claude">${ico}<span class="txt">${txt}</span></div>`;
-    } else if (rem) {
+    if (rem) {
       leftHtml = `<div class="c-status"><span class="c-icon ${rem.due ? 'warn' : ''}">${icon('alarm')}</span><span class="txt">${rem.at ? `<b>${esc(rem.at)}</b> ` : ''}${esc(rem.text)}</span></div>`;
-    } else if (cc) {
-      leftHtml = `<div class="c-status" data-cc-open="${esc(cc.id)}" title="Abrir en Claude"><span class="c-icon">${icon('check')}</span><span class="txt"><b>${esc(cc.project)}</b> · listo</span></div>`;
     }
   }
   if (leftHtml !== lastCompactKey) { left.innerHTML = leftHtml; lastCompactKey = leftHtml; }
   $('miniViz').style.display = rightMode === 'viz' ? '' : 'none';
   right.classList.toggle('empty', rightMode === 'viz' && !S.audioActive);
-  island.classList.toggle('pulse-wait', S.pending.length > 0 || S.claude.some((s) => s.status === 'waiting'));
+  island.classList.toggle('pulse-wait', !!(S.remindShow && S.remindShow.until > now));
 }
 
 // ============ Visualizador (audio del sistema en loopback) ============
@@ -528,137 +498,7 @@ function drawViz() {
   if (S.open && S.view === 'main') drawBars($('bigViz'), viz.levels, color, 5, false);
 }
 
-// ============ Claude Code ============
-// Respuestas que vas eligiendo: id del permiso -> [{ sel: Set de opciones, other: texto libre }]
-const qAns = {};
-const qState = (p) => (qAns[p.id] = qAns[p.id] || p.questions.map(() => ({ sel: new Set(), other: '' })));
-function qAnswers(p) {
-  const st = qState(p); const out = {};
-  for (let k = 0; k < p.questions.length; k++) {
-    const vals = [...st[k].sel]; if (st[k].other.trim()) vals.push(st[k].other.trim());
-    if (!vals.length) return null;
-    out[p.questions[k].question] = vals.join(', ');
-  }
-  return out;
-}
-function questionCard(p) {
-  const st = qState(p); const ready = !!qAnswers(p);
-  const qs = p.questions.map((q, k) => `<div class="q-block">
-      <div class="q-head">${q.header ? `<span class="q-tag">${esc(q.header)}</span>` : ''}${q.multiSelect ? '<span class="q-multi">Varias opciones</span>' : ''}</div>
-      <div class="q-text">${esc(q.question)}</div>
-      <div class="q-opts">${q.options.map((o) => `<button type="button" class="q-opt ${st[k].sel.has(o.label) ? 'on' : ''}" data-q-id="${p.id}" data-q="${k}" data-opt="${esc(o.label)}">
-          <span class="q-check">${icon('check')}</span><span class="q-ol"><b>${esc(o.label)}</b>${o.description ? `<small>${esc(o.description)}</small>` : ''}</span></button>`).join('')}
-        <input type="text" class="q-other ${st[k].other.trim() ? 'on' : ''}" data-q-id="${p.id}" data-q="${k}" placeholder="Otra respuesta…" maxlength="500" value="${esc(st[k].other)}">
-      </div></div>`).join('');
-  return `<div class="perm-card q-card" data-card="${p.id}">
-      <div class="perm-top"><span class="c-icon warn">${icon('claude')}</span>
-        <div class="perm-main"><div class="perm-title"><b>${esc(p.project)}</b> te pregunta</div></div></div>
-      ${qs}
-      <div class="perm-btns">
-        <button class="pbtn no" data-perm="deny" data-id="${p.id}">${icon('x')}<span>Denegar</span></button>
-        <button class="pbtn ok" data-perm="allow" data-id="${p.id}" ${ready ? '' : 'disabled'} title="${ready ? 'Mandar la respuesta a Claude' : 'Elige una opción en cada pregunta'}">${icon('send')}<span>Responder</span></button>
-      </div></div>`;
-}
-function permCards() {
-  return S.pending.map((p) => (p.questions ? questionCard(p) : `<div class="perm-card">
-      <div class="perm-top"><span class="c-icon warn">${icon('shield')}</span>
-        <div class="perm-main"><div class="perm-title"><b>${esc(p.project)}</b> quiere ${esc(p.verb.toLowerCase())} <b>${esc(p.obj)}</b></div>
-        ${p.detail ? `<code class="perm-detail">${esc(p.detail)}</code>` : ''}</div></div>
-      <div class="perm-btns">
-        <button class="pbtn no" data-perm="deny" data-id="${p.id}">${icon('x')}<span>Denegar</span></button>
-        <button class="pbtn ok" data-perm="allow" data-id="${p.id}">${icon('check')}<span>Permitir</span></button>
-      </div></div>`)).join('');
-}
-// Solo se redibujan las tarjetas si cambian los permisos pendientes o lo que has elegido
-// (las sesiones de Claude se actualizan muy a menudo y se perdería lo que escribes en "Otra respuesta")
-let lastPermKey = '';
-function renderPerms(force) {
-  const key = S.pending.map((p) => p.id).join('|');
-  if (!force && key === lastPermKey) return;
-  lastPermKey = key;
-  for (const id of Object.keys(qAns)) if (!S.pending.some((p) => p.id === id)) delete qAns[id];
-  const cards = permCards();
-  $('permList').innerHTML = cards;
-  $('permMain').innerHTML = cards;
-  resize();
-}
-const permOf = (id) => S.pending.find((p) => p.id === id);
-document.addEventListener('click', (e) => {
-  const b = e.target.closest('.q-opt'); if (!b) return;
-  const p = permOf(b.dataset.qId); if (!p) return;
-  const k = +b.dataset.q; const st = qState(p)[k]; const label = b.dataset.opt;
-  if (p.questions[k].multiSelect) { if (st.sel.has(label)) st.sel.delete(label); else st.sel.add(label); }
-  else { const was = st.sel.has(label); st.sel.clear(); if (!was) st.sel.add(label); st.other = ''; }
-  renderPerms(true);
-});
-document.addEventListener('input', (e) => {
-  const i = e.target.closest('.q-other'); if (!i) return;
-  const p = permOf(i.dataset.qId); if (!p) return;
-  const k = +i.dataset.q; const st = qState(p)[k];
-  st.other = i.value;
-  if (i.value.trim() && !p.questions[k].multiSelect && st.sel.size) {
-    st.sel.clear();
-    i.closest('.q-block').querySelectorAll('.q-opt.on').forEach((x) => x.classList.remove('on'));
-  }
-  i.classList.toggle('on', !!i.value.trim());
-  const ready = !!qAnswers(p);
-  document.querySelectorAll(`[data-card="${p.id}"] .pbtn.ok`).forEach((x) => { x.disabled = !ready; });
-});
-document.addEventListener('keydown', (e) => {
-  const i = e.target.closest && e.target.closest('.q-other'); if (!i || e.key !== 'Enter') return;
-  const p = permOf(i.dataset.qId); const a = p && qAnswers(p);
-  if (a) { stopTyping(); notch.claudeDecide(p.id, 'allow', a); }
-});
-function renderClaude() {
-  const items = S.claude.filter((s) => s.status !== 'idle' || Date.now() - s.t < 10 * 60e3);
-  const sessHtml = items.map((s) => {
-    const st = { working: 'Trabajando', waiting: 'Esperando tu respuesta', done: 'Terminado', idle: 'En espera' }[s.status];
-    const ico = s.status === 'done' ? `<span class="c-icon">${icon('check')}</span>` : `<span class="dot ${s.status}" ${s.status === 'idle' ? 'style="background:var(--sub)"' : ''}></span>`;
-    return `<div class="cc ${s.status}" data-cc="${esc(s.id)}" title="Abrir esta conversación">${ico}<div class="cc-main">
-      <div class="cc-proj">${esc(s.project)} <span class="cc-state">· ${st}</span></div>
-      <div class="cc-act">${esc(s.verb)} ${esc(s.obj)}</div>
-      ${s.history && s.history.length > 1 ? `<div class="cc-hist">${s.history.slice(1, 4).map(esc).join('  ·  ')}</div>` : ''}
-    </div></div>`;
-  }).join('');
-  $('claudeList').innerHTML = sessHtml || (S.pending.length ? '' : '<div class="empty">Sin sesiones de Claude Code activas.<br>Cuando Claude trabaje, pida permiso o termine, aparecerá aquí.</div>');
-  renderPerms();
-  const busy = S.pending.length + S.claude.filter((s) => s.status === 'working' || s.status === 'waiting').length;
-  $('ccBadge').textContent = busy || '';
-  $('ccBadge').classList.toggle('warn', S.pending.length > 0);
-  resize();
-}
-notch.onClaude((list) => { S.claude = list; renderClaude(); renderCompact(); });
-notch.onClaudePending((list) => { S.pending = list; renderClaude(); renderCompact(); });
-notch.onClaudeAlert(({ kind, session }) => {
-  if (kind === 'Stop') {
-    S.doneShownUntil[session.id] = Date.now() + 10000;
-    setTimeout(() => { notch.claudeDismiss(session.id); renderCompact(); }, 10000);
-    pulse('pulse-done');
-    chime([659.25, 987.77]);
-  } else {
-    chime([523.25, 523.25]);
-  }
-  renderCompact();
-});
-// Clic en una sesión: ir a su ventana (terminal, VS Code o la app de Claude)
-$('claudeList').addEventListener('click', (e) => {
-  const c = e.target.closest('[data-cc]'); if (!c) return;
-  notch.claudeFocus(c.dataset.cc);
-  setOpen(false);
-});
-document.addEventListener('click', (e) => {
-  const b = e.target.closest('[data-perm]'); if (!b) return;
-  e.stopPropagation();
-  if (b.disabled) return;
-  const p = permOf(b.dataset.id);
-  if (p && p.questions && b.dataset.perm === 'allow') {
-    const a = qAnswers(p); if (!a) return;
-    stopTyping(); notch.claudeDecide(p.id, 'allow', a); return;
-  }
-  if (p && p.questions) stopTyping();
-  notch.claudeDecide(b.dataset.id, b.dataset.perm);
-}, true);
-
+// ============ Avisos (pulso y sonido) ============
 function pulse(cls) { island.classList.remove(cls); void island.offsetWidth; island.classList.add(cls); }
 let actx = null;
 function chime(notes) {
@@ -972,49 +812,152 @@ $('trayGrid').addEventListener('contextmenu', (e) => {
   notch.trayClick(b.dataset.tray, 'right'); setOpen(false);
 }, true);
 
-// ============ Pregúntale a Claude ============
+// ============ Pregúntale a Gemini ============
+function askModelName() {
+  const id = (S.cfg && S.cfg.geminiModel) || 'gemini-4-hydrogen';
+  return String(id).replace(/^models\//, '').split('-').map((w) => (w ? w[0].toUpperCase() + w.slice(1) : '')).join(' ');
+}
 function renderAsk(streaming) {
   const log = $('askLog');
-  const items = S.ask.slice(-4);
-  log.innerHTML = items.map((m) => `<div class="msg ${m.role}${m.error ? ' error' : ''}">${m.ai ? `<small class="msg-ai">${esc(m.ai)}</small>` : ''}${esc(m.text)}${m.auth ? `<button type="button" class="ask-login" id="askLogin">${icon('term')}<span>Iniciar sesión</span></button>` : ''}</div>`).join('')
-    + (S.asking ? `<div class="msg claude pending"><small class="msg-ai">${esc(S.askModel || 'Haiku')}${S.askModel === 'Sonnet' && !streaming ? ' · pregunta complicada, pensando más' : ''}</small>${streaming ? esc(streaming) : '<span class="typing"><i></i><i></i><i></i></span>'}</div>` : '');
+  const items = S.ask.slice(-6);
+  log.innerHTML = items.map((m) => `<div class="msg ${m.role}${m.error ? ' error' : ''}">${m.ai ? `<small class="msg-ai">${esc(m.ai)}</small>` : ''}${esc(m.text)}</div>`).join('')
+    + (S.asking ? `<div class="msg ai pending"><small class="msg-ai">${esc(askModelName())}</small>${streaming ? esc(streaming) : '<span class="typing"><i></i><i></i><i></i></span>'}</div>` : '');
   log.style.display = items.length || S.asking ? '' : 'none';
-  $('askOpen').hidden = S.asking || !S.ask.some((m) => m.role === 'claude' && !m.error);
   log.scrollTop = log.scrollHeight;
   resize();
 }
-notch.onClaudeAskChunk((txt) => { if (S.asking) renderAsk(txt); });
-// Haiku vio la pregunta complicada y la pasa a Sonnet
-notch.onClaudeAskModel((m) => { S.askModel = m; if (S.asking) renderAsk(); });
+notch.onAiAskChunk((txt) => { if (S.asking) renderAsk(txt); });
 $('askForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const q = $('askText').value.trim(); if (!q || S.asking) return;
   $('askText').value = '';
   S.ask.push({ role: 'user', text: q }); S.asking = true; renderAsk();
-  S.askModel = 'Haiku';
-  const r = await notch.claudeAsk(q);
+  const r = await notch.aiAsk(q);
   S.asking = false;
-  S.ask.push({ role: 'claude', ai: r.model, text: r.text || (r.ok ? '(sin respuesta)' : 'No se pudo preguntar a Claude.'), error: !r.ok, auth: !!r.auth });
+  S.ask.push({ role: 'ai', ai: (r && r.model) || askModelName(), text: (r && r.text) || (r && r.ok ? '(sin respuesta)' : 'No se pudo preguntar a Gemini.'), error: !(r && r.ok) });
   renderAsk();
-  // Se cerró mientras respondía: se pasa a la app ahora que ya tiene la respuesta
-  if (S.archivePending && !S.open) archiveAsk();
 });
+$('askClear').onclick = () => {
+  S.ask = []; S.asking = false;
+  notch.aiAskReset();
+  renderAsk();
+  startTyping($('askText'));
+};
 
-// Al cerrar la conversación (clic fuera, ↗ o ⟲) se añade sola a la app de Claude y el notch empieza otra
-function archiveAsk() {
-  if (S.asking) { S.archivePending = true; return; }
-  S.archivePending = false;
-  const had = S.ask.some((m) => m.role === 'claude' && !m.error);
-  if (!S.ask.length) return;
-  S.ask = []; renderAsk();
-  if (had) notch.claudeAskOpen(); else notch.claudeAskReset();
+// ============ IA Local (llama-server / Qwen4) ============
+let localAiState = null;
+let localAiBusy = false;
+let localAiCopied = false;
+const fmtTok = (n) => {
+  n = Math.round(n || 0);
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+};
+function sparkSvg(vals, active) {
+  const w = 220, h = 34;
+  const arr = (vals && vals.length) ? vals : [0, 0];
+  const max = Math.max(1, ...arr);
+  const hasData = arr.some((v) => v > 0);
+  if (!hasData) {
+    return `<svg class="lai-spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><line x1="2" y1="${h - 4}" x2="${w - 2}" y2="${h - 4}" stroke="currentColor" stroke-opacity=".28" stroke-width="1.8" stroke-dasharray="3 5" stroke-linecap="round"/></svg>`;
+  }
+  const pts = arr.map((v, i) => {
+    const x = (i / Math.max(1, arr.length - 1)) * w;
+    const y = h - 4 - (v / max) * (h - 9);
+    return [x, y];
+  });
+  const line = pts.map(([x, y], i) => `${i ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+  const area = `${line} L${w},${h} L0,${h} Z`;
+  return `<svg class="lai-spark ${active ? 'on' : ''}" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+    <path class="area" d="${area}"/><path class="line" d="${line}"/></svg>`;
 }
-$('askLog').addEventListener('click', (e) => {
-  if (!e.target.closest('#askLogin')) return;
-  notch.claudeLogin(); setOpen(false);
+function renderLocalAi(st) {
+  localAiState = st;
+  const host = $('localAi');
+  if (!host || !st) return;
+  const loaded = st.state === 'loaded';
+  const loading = st.state === 'loading';
+  const err = st.state === 'error';
+  const on = loaded || loading;
+  const statusTxt = loaded ? 'Loaded' : loading ? 'Loading…' : err ? 'Error' : 'Unloaded';
+  const statusCls = loaded ? 'loaded' : loading ? 'loading' : err ? 'error' : 'unloaded';
+  const vram = st.gpu ? `${st.gpu.usedGb.toFixed(1)} GB VRAM` : 'GPU';
+  const sub = err && st.error ? st.error
+    : on ? `${st.activeName} · ${vram}`
+    : `${st.activeName} · ${st.gpu ? `${st.gpu.name.replace(/^NVIDIA GeForce\s+/i, '')} · ${vram}` : 'Listo para cargar'}`;
+  const pills = (st.models || []).map((m) =>
+    `<button type="button" class="lai-pill ${m.id === st.selected ? 'on' : ''}" data-lai-model="${esc(m.id)}">${esc(m.name)}</button>`).join('');
+  const p = st.prefill || { tokS: 0, total: 0, reused: 0, history: [] };
+  const g = st.gen || { tokS: 0, total: 0, history: [] };
+  host.innerHTML = `
+    <div class="lai-head ${statusCls}">
+      <div class="lai-head-l">
+        <span class="lai-ico">${icon('bot')}</span>
+        <div class="lai-meta">
+          <div class="lai-title">${statusTxt}</div>
+          <div class="lai-sub" title="${esc(sub)}">${esc(sub)}</div>
+        </div>
+      </div>
+      <button type="button" class="lai-switch ${on ? 'on' : ''}" id="laiToggle" ${localAiBusy ? 'disabled' : ''} title="${on ? 'Descargar modelo' : 'Cargar modelo'}"><span></span></button>
+    </div>
+    ${pills ? `<div class="lai-models">${pills}</div>` : ''}
+    <div class="lai-metrics">
+      <div class="lai-card">
+        <div class="lai-k">PREFILL</div>
+        <div class="lai-v"><b>${p.tokS.toFixed(1)}</b><small>tok/s</small></div>
+        ${sparkSvg(p.history, false)}
+        <div class="lai-foot">${fmtTok(p.total)} tok · ${fmtTok(p.reused)} reused</div>
+      </div>
+      <div class="lai-card ${loaded && g.tokS > 0 ? 'live' : ''}">
+        <div class="lai-k">GENERATION</div>
+        <div class="lai-v"><b>${g.tokS.toFixed(1)}</b><small>tok/s</small></div>
+        ${sparkSvg(g.history, loaded)}
+        <div class="lai-foot">${fmtTok(g.total)} tok written</div>
+      </div>
+    </div>
+    <div class="lai-bar">
+      <button type="button" class="lai-api" id="laiCopy" title="Copiar URL OpenAI compatible">
+        <span class="k">API</span>
+        <span class="u">${localAiCopied ? 'Copiado al portapapeles' : esc(st.apiDisplay)}</span>
+        ${icon(localAiCopied ? 'check' : 'copy')}
+      </button>
+      <button type="button" class="lai-btn ${on ? 'unload' : 'load'}" id="laiBtn" ${localAiBusy ? 'disabled' : ''}>${on ? 'Unload' : 'Load'}</button>
+    </div>`;
+  resize();
+}
+async function pollLocalAi() {
+  try {
+    const st = await notch.localAiStatus();
+    if (st) renderLocalAi(st);
+  } catch (e) { notch.log('localAi err', e.message); }
+}
+async function toggleLocalAi() {
+  if (localAiBusy) return;
+  localAiBusy = true;
+  if (localAiState) renderLocalAi(localAiState);
+  try {
+    const on = localAiState && (localAiState.state === 'loaded' || localAiState.state === 'loading');
+    const st = on ? await notch.localAiStop() : await notch.localAiStart(localAiState && localAiState.selected);
+    renderLocalAi(st);
+  } finally { localAiBusy = false; }
+}
+$('localAi').addEventListener('click', async (e) => {
+  if (e.target.closest('#laiToggle') || e.target.closest('#laiBtn')) { toggleLocalAi(); return; }
+  const m = e.target.closest('[data-lai-model]');
+  if (m && !localAiBusy) {
+    localAiBusy = true;
+    try { renderLocalAi(await notch.localAiSelect(m.dataset.laiModel)); } finally { localAiBusy = false; }
+    return;
+  }
+  if (e.target.closest('#laiCopy')) {
+    await notch.localAiCopy();
+    localAiCopied = true;
+    if (localAiState) renderLocalAi(localAiState);
+    setTimeout(() => { localAiCopied = false; if (localAiState && S.open && S.view === 'ai') renderLocalAi(localAiState); }, 1500);
+  }
 });
-$('askClear').onclick = () => archiveAsk();
-$('askOpen').onclick = () => { if (!S.asking) setOpen(false); }; // al cerrarse el notch pasa a la app
+setInterval(() => {
+  if (S.open && S.view === 'ai') pollLocalAi();
+}, 1500);
 
 // ============ Barra lateral ============
 let barStats = null;
@@ -1051,7 +994,7 @@ function scheduleFit() { cancelAnimationFrame(fitRaf); fitRaf = requestAnimation
 function fitBar() {
   const right = document.querySelector('.bar-right');
   const trayItems = [...$('barTray').querySelectorAll('.bar-tray-item:not(.more-tray)')];
-  const steps = [$('barNet'), $('barStats'), $('barMediaTxt'), $('barUsage'), $('barGemini'), $('barMouse')];
+  const steps = [$('barNet'), $('barStats'), $('barMediaTxt'), $('barGemini'), $('barMouse')];
   [...steps, ...trayItems].forEach((el) => el.classList.remove('fit-hidden'));
   const over = () => right.scrollWidth > right.clientWidth + 1;
   for (const el of steps) { if (!over()) return; el.classList.add('fit-hidden'); }
@@ -1073,7 +1016,7 @@ function renderBarStats() {
 async function pollBarStats() { barStats = await notch.stats(); renderBarStats(); }
 setInterval(pollBarStats, 3000);
 
-// ---- Consumo de Claude (5 h · 7 días) y batería del ratón ----
+// ---- Consumo de Gemini (Antigravity) y batería del ratón ----
 function agoTxt(ms) {
   const m = Math.round(ms / 60000);
   if (m < 1) return 'ahora';
@@ -1083,27 +1026,34 @@ function agoTxt(ms) {
 }
 function renderBarExtras(x) {
   const now = (x && x.now) || Date.now();
-  const u = x && x.usage;
-  const ub = $('barUsage');
-  // Muestra de hace más de 7 días: ya no dice nada
-  ub.hidden = !u || now - u.t > 7 * 864e5;
-  if (!ub.hidden) {
-    // Si la muestra tiene más de 5 h, la ventana de 5 h ya se ha reiniciado desde entonces
-    const fhOld = now - u.t > 5 * 36e5;
-    const lvl = (v) => (v >= 90 ? 'crit' : v >= 70 ? 'warn' : '');
-    ub.innerHTML = `${icon('claude')}<span class="st ${fhOld ? 'old' : lvl(u.fh)}"><span class="k">5h</span>${fhOld ? '—' : Math.round(u.fh) + '%'}</span>`
-      + `<span class="st ${lvl(u.sd)}"><span class="k">7d</span>${Math.round(u.sd)}%</span>`;
-    ub.title = `Consumo del plan de Claude\nSesión (5 h): ${fhOld ? 'reiniciada' : Math.round(u.fh) + '%'}\nSemana (7 días): ${Math.round(u.sd)}%\nDato de la app de Claude, ${agoTxt(now - u.t)}`;
-  }
   const g = x && x.gemini;
   const gb = $('barGemini');
-  gb.hidden = !g;
-  if (g) {
-    const lvl = g.used >= 90 ? 'crit' : g.used >= 70 ? 'warn' : '';
-    gb.innerHTML = `${icon('gemini')}<span class="st ${lvl}">${Math.round(g.used)}%</span>`;
-    const r = g.reset ? new Date(g.reset) : null;
-    const rTxt = r ? `${r.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })}${r.toDateString() !== new Date(now).toDateString() ? ' del ' + r.toLocaleDateString('es-ES', { day: 'numeric', month: 'short' }) : ''}` : '';
-    gb.title = `Consumo de Gemini (Antigravity): ${g.used}% usado${rTxt ? `\nSe reinicia a las ${rTxt}` : ''}`;
+  gb.hidden = !g || (!g.fh && !g.wk);
+  if (!gb.hidden) {
+    const lvl = (v) => (v >= 90 ? 'crit' : v >= 70 ? 'warn' : '');
+    const fmtReset = (ts) => {
+      if (!ts) return '';
+      const r = new Date(ts);
+      const hm = r.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+      return r.toDateString() === new Date(now).toDateString()
+        ? hm
+        : `${r.toLocaleDateString('es-ES', { day: 'numeric', month: 'short' })} ${hm}`;
+    };
+    const fhOld = g.fh && !g.live && g.fh.reset && now >= g.fh.reset;
+    const wkOld = g.wk && !g.live && g.wk.reset && now >= g.wk.reset;
+    const parts = [];
+    const lines = ['Consumo de Gemini (Antigravity)'];
+    if (g.fh) {
+      parts.push(`<span class="st ${fhOld ? 'old' : lvl(g.fh.used)}"><span class="k">5h</span>${fhOld ? '0%' : Math.round(g.fh.used) + '%'}</span>`);
+      lines.push(`Sesión (5 h): ${fhOld ? 'reiniciada' : `${g.fh.used}% usado (${g.fh.left}% restante)`}${g.fh.reset && !fhOld ? ` · reinicia ${fmtReset(g.fh.reset)}` : ''}`);
+    }
+    if (g.wk) {
+      parts.push(`<span class="st ${wkOld ? 'old' : lvl(g.wk.used)}"><span class="k">7d</span>${wkOld ? '0%' : Math.round(g.wk.used) + '%'}</span>`);
+      lines.push(`Semana (7 días): ${wkOld ? 'reiniciada' : `${g.wk.used}% usado (${g.wk.left}% restante)`}${g.wk.reset && !wkOld ? ` · reinicia ${fmtReset(g.wk.reset)}` : ''}`);
+    }
+    if (!g.live && g.t) lines.push(`Último dato en caché, ${agoTxt(now - g.t)}`);
+    gb.innerHTML = `${icon('gemini')}${parts.join('')}`;
+    gb.title = lines.join('\n');
   }
   const mo = x && x.mouse;
   const mb = $('barMouse');
@@ -1120,7 +1070,6 @@ function renderBarExtras(x) {
 async function pollBarExtras() { try { renderBarExtras(await notch.barExtras()); } catch {} }
 pollBarExtras();
 setInterval(pollBarExtras, 60000);
-$('barUsage').onclick = () => notch.claudeUsageOpen();
 function renderBarTray() {
   // Solo los que has fijado (en el orden en que los fijaste); la flecha abre la bandeja completa.
   const pins = (S.cfg && S.cfg.barTrayPins) || [];
@@ -1333,15 +1282,13 @@ document.addEventListener('click', async (e) => {
   $('folderTiles').innerHTML = (S.cfg.folders || []).map((f, i) =>
     `<button class="tile" data-folder="${i}"><i data-icon="folder"></i><span>${esc(f.title)}</span></button>`).join('');
   hydrateIcons();
+  $('askText').placeholder = `Pregúntale a ${askModelName()}…`;
   setView('main');
   tick(); renderCalendar(); renderMedia(); renderCompact(); refreshTheme(); loadPlans();
-  S.claude = await notch.claudeSessions();
-  S.pending = await notch.claudePending();
-  renderClaude();
   await loadTodos();
   // No avisar al arrancar de recordatorios que ya pasaron.
   for (const t of S.todos) if (t.due && new Date(t.due).getTime() <= Date.now()) S.remindAlerted.add(`${t.id}|${t.due}`);
-  renderAsk(); renderTray(); renderBar(); pollBarStats();
+  renderAsk(); renderTray(); renderBar(); pollBarStats(); pollLocalAi();
   startViz();
   resize();
 })();
@@ -1349,10 +1296,10 @@ document.addEventListener('click', async (e) => {
 // Bandeja: volver a pedir los iconos a todas las apps (por si alguno no llegó)
 $('trayRescan').addEventListener('click', (e) => { e.preventDefault(); notch.native({ cmd: 'trayrescan' }); });
 
-// ============ Buscador (Alt+S por defecto) ============
+// ============ Buscador (Ctrl+Q / Alt+S) ============
 // Apps del menú Inicio, juegos de Steam y archivos del índice de Windows. Las apps y juegos se filtran
 // aquí al instante; los archivos se piden al buscador del sistema con una pequeña espera al teclear.
-const LS = { idx: { apps: [], games: [], usage: {} }, files: [], fileQ: '', sel: 0, items: [], seq: 0, timer: 0, convs: [] };
+const LS = { idx: { apps: [], games: [], usage: {} }, files: [], fileQ: '', sel: 0, items: [], seq: 0, timer: 0 };
 const lsInput = $('lsInput'), lsList = $('lsList');
 const lsNorm = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
 // Puntuación de una palabra contra un nombre: exacto > empieza > empieza palabra > iniciales > contiene > salteado
@@ -1400,35 +1347,7 @@ function lsHighlight(name, q) {
   return html + (open ? '</b>' : '');
 }
 const lsFileIcons = new Map();
-// "@texto": conversaciones de la app de Claude por su título (las más recientes primero)
-const lsConvMode = () => lsInput.value.trimStart().startsWith('@');
-const lsConvQuery = () => lsInput.value.trimStart().slice(1);
-function lsConvCandidates(q) {
-  const terms = lsNorm(q).split(/\s+/).filter(Boolean);
-  const list = LS.convs.map((c, i) => ({ type: 'conv', id: c.id, name: c.title, sub: c.project ? `Claude · ${c.project}` : 'Claude', rank: i }));
-  if (!terms.length) return list.slice(0, 8);
-  const scored = [];
-  for (const it of list) { const sc = lsScore(it.name, terms); if (sc >= 0) scored.push([sc - it.rank * 2, it]); }
-  return scored.sort((a, b) => b[0] - a[0]).slice(0, 8).map((x) => x[1]);
-}
-async function lsLoadConvs() { try { LS.convs = await notch.claudeConversations(); } catch { LS.convs = []; } if (S.view === 'search' && lsConvMode()) renderLS(); }
-// Autocompletado: lo que falta del título elegido se ve en gris detrás de lo escrito; Tab o → lo completa
-function lsGhostText() {
-  const it = lsConvMode() && LS.items[LS.sel]; if (!it) return '';
-  const typed = lsConvQuery();
-  return it.name.toLowerCase().startsWith(typed.toLowerCase()) ? it.name.slice(typed.length) : '';
-}
-function renderGhost() {
-  const g = $('lsGhost'); const rest = lsGhostText();
-  g.textContent = rest ? lsInput.value + rest : '';
-}
-function lsComplete() {
-  const it = LS.items[LS.sel]; if (!it) return false;
-  lsInput.value = '@' + it.name + ' '; renderLS(); return true;
-}
 function renderLS() {
-  if (lsConvMode()) return renderLSConv();
-  $('lsGhost').textContent = '';
   const q = lsInput.value, qt = q.trim();
   const apps = lsCandidates(q);
   const files = qt.length >= 2 && LS.fileQ === qt
@@ -1437,7 +1356,7 @@ function renderLS() {
   LS.items = [...apps, ...files];
   if (LS.sel >= LS.items.length) LS.sel = Math.max(0, LS.items.length - 1);
   if (!LS.items.length) {
-    const msg = !qt ? 'Escribe para buscar apps, juegos y archivos · @ para conversaciones de Claude (y mandarles un mensaje)' : (qt.length >= 2 && LS.fileQ !== qt ? 'Buscando…' : 'Sin resultados');
+    const msg = !qt ? 'Escribe para buscar apps, juegos y archivos' : (qt.length >= 2 && LS.fileQ !== qt ? 'Buscando…' : 'Sin resultados');
     lsList.innerHTML = `<div class="ls-empty">${msg}</div>`;
     return;
   }
@@ -1459,43 +1378,9 @@ function renderLS() {
   });
   const sel = lsList.querySelector('.ls-item.sel'); if (sel) sel.scrollIntoView({ block: 'nearest' });
 }
-// "@título " + texto: mensaje para esa conversación (el título más largo que encaje)
-function lsConvTarget(q) {
-  const lq = q.toLowerCase(); let best = null;
-  for (const c of LS.convs) {
-    const t = c.title.toLowerCase();
-    if (lq.startsWith(t + ' ') && (!best || c.title.length > best.title.length)) best = c;
-  }
-  return best ? { conv: best, msg: q.slice(best.title.length + 1) } : null;
-}
-function renderLSConv() {
-  const q = lsConvQuery();
-  const target = lsConvTarget(q);
-  if (target) {
-    const { conv, msg } = target;
-    LS.items = [{ type: 'convmsg', id: conv.id, name: conv.title, msg: msg.trim() }];
-    LS.sel = 0;
-    const note = LS.sendErr ? `<div class="ls-send-err">${esc(LS.sendErr)}</div>` : '';
-    lsList.innerHTML = `<div class="ls-group">Mensaje para esta conversación</div>
-      <button class="ls-item sel ls-send" data-i="0"><i class="ls-gly ls-claude">${icon('send')}</i><span class="ls-txt"><span class="ls-name">${esc(conv.title)}</span><span class="ls-sub">${msg.trim() ? esc(msg.trim()) : 'Escribe el mensaje…'}</span></span><span class="ls-kbd">${LS.sending ? 'Enviando…' : LS.sendBusy ? 'Abrir' : 'Enviar'}</span></button>${note}`;
-    $('lsGhost').textContent = '';
-    return;
-  }
-  LS.items = lsConvCandidates(q);
-  if (LS.sel >= LS.items.length) LS.sel = Math.max(0, LS.items.length - 1);
-  if (!LS.items.length) {
-    lsList.innerHTML = `<div class="ls-empty">${LS.convs.length ? 'Ninguna conversación se llama así' : 'No encuentro conversaciones de Claude'}</div>`;
-    renderGhost(); return;
-  }
-  lsList.innerHTML = `<div class="ls-group">Conversaciones de Claude</div>` + LS.items.map((it, i) =>
-    `<button class="ls-item${i === LS.sel ? ' sel' : ''}" data-i="${i}"><i class="ls-gly ls-claude">${icon('claude')}</i><span class="ls-txt"><span class="ls-name">${lsHighlight(it.name, q)}</span><span class="ls-sub">${esc(it.sub)}</span></span><span class="ls-kbd">Enter</span></button>`).join('');
-  const sel = lsList.querySelector('.ls-item.sel'); if (sel) sel.scrollIntoView({ block: 'nearest' });
-  renderGhost();
-}
 function lsQueryFiles() {
   const q = lsInput.value.trim();
   clearTimeout(LS.timer);
-  if (lsConvMode()) return;
   if (q.length < 2) { LS.files = []; LS.fileQ = q; return; }
   LS.timer = setTimeout(async () => {
     const id = ++LS.seq;
@@ -1504,87 +1389,18 @@ function lsQueryFiles() {
     LS.files = list; LS.fileQ = q; renderLS();
   }, 140);
 }
-// ---- Mini chat con una conversación de Claude (se empieza con "@título mensaje" en el buscador) ----
-// S.conv = { id, title, thread: [{ role: 'user'|'claude', text, error }], waiting }
-function renderConv() {
-  const host = $('convHost'); const c = S.conv;
-  if (!c) { host.innerHTML = ''; resize(); return; }
-  const input = host.querySelector('.conv-in');
-  const draft = input ? input.value : '', hadFocus = input && document.activeElement === input;
-  const msgs = c.thread.slice(-6).map((m) => `<div class="conv-msg ${m.role}${m.error ? ' error' : ''}">${esc(m.text)}</div>`).join('')
-    + (c.waiting ? '<div class="conv-msg claude pending"><span class="typing"><i></i><i></i><i></i></span></div>' : '');
-  host.innerHTML = `<div class="conv-reply">
-    <div class="conv-reply-h" data-open title="Abrir en Claude">${icon('claude')}<b>${esc(c.title)}</b><span>${c.waiting ? 'pensando…' : 'abrir en Claude'}</span><i class="conv-x" data-x title="Cerrar">${icon('x')}</i></div>
-    <div class="conv-note">Se guarda en esa conversación y Claude lo tiene en cuenta; en la app se verá la próxima vez que abras Claude.</div>
-    <div class="conv-log">${msgs}</div>
-    <form class="conv-form" autocomplete="off"><input class="conv-in" placeholder="${c.waiting ? 'Esperando respuesta…' : 'Responder…'}" maxlength="8000"><button type="submit" class="icon-btn sm" title="Enviar">${icon('send')}</button></form>
-  </div>`;
-  const ni = host.querySelector('.conv-in'); ni.value = draft;
-  if (hadFocus) ni.focus();
-  const log = host.querySelector('.conv-log'); log.scrollTop = log.scrollHeight;
-  resize();
-}
-async function convSend(text) {
-  const c = S.conv; if (!c || c.waiting || !text.trim()) return;
-  c.thread.push({ role: 'user', text: text.trim() }); c.waiting = true; renderConv();
-  const r = await notch.claudeConvSend(c.id, text.trim());
-  if (S.conv !== c) return;
-  if (!r || !r.ok) { c.waiting = false; c.thread.push({ role: 'claude', error: true, text: (r && r.text) || 'No se pudo enviar.' }); renderConv(); }
-}
-$('convHost').addEventListener('click', (e) => {
-  const c = S.conv; if (!c) return;
-  if (e.target.closest('[data-x]')) { S.conv = null; renderConv(); return; }
-  if (e.target.closest('[data-open]')) { notch.launcherOpen({ type: 'conv', id: c.id }); setOpen(false); return; }
-  if (e.target.closest('.conv-in')) startTyping(e.target.closest('.conv-in'));
-});
-$('convHost').addEventListener('submit', (e) => {
-  e.preventDefault();
-  const i = e.target.querySelector('.conv-in'); const t = i.value; i.value = '';
-  convSend(t);
-});
-async function lsSendConv(it) {
-  if (LS.sending) return;
-  if (LS.sendBusy) { notch.launcherOpen({ type: 'conv', id: it.id }); setOpen(false); return; } // ocupada: se abre en Claude
-  if (!it.msg) return;
-  LS.sending = true; LS.sendErr = ''; renderLS();
-  const r = await notch.claudeConvSend(it.id, it.msg);
-  LS.sending = false;
-  if (r && r.ok) { // la conversación sigue en la pestaña de Claude, donde se puede contestar
-    LS.sendBusy = false; lsInput.value = '';
-    S.conv = { id: it.id, title: it.name, thread: [{ role: 'user', text: it.msg }], waiting: true };
-    setView('claude'); renderConv(); return;
-  }
-  LS.sendErr = (r && r.text) || 'No se pudo enviar.'; LS.sendBusy = !!(r && r.busy);
-  renderLS();
-}
-notch.onConvSendFailed(({ id, title, text }) => {
-  if (!S.conv || S.conv.id !== id) S.conv = { id, title, thread: [] };
-  S.conv.waiting = false; S.conv.thread.push({ role: 'claude', error: true, text: `No se pudo terminar: ${text}` });
-  renderConv();
-});
-notch.onConvSendDone(({ id, title, text }) => {
-  if (!S.conv || S.conv.id !== id) S.conv = { id, title, thread: [] };
-  S.conv.waiting = false; S.conv.thread.push({ role: 'claude', text: text || '(sin texto)' });
-  renderConv(); renderCompact();
-});
 function lsOpen(i, reveal) {
   const it = LS.items[i]; if (!it) return;
-  if (it.type === 'convmsg') return lsSendConv(it);
   if (reveal && it.type === 'file') notch.launcherReveal(it.path);
   else notch.launcherOpen({ type: it.type, id: it.id, path: it.path });
   const k = lsKey(it); LS.idx.usage = LS.idx.usage || {}; LS.idx.usage[k] = (LS.idx.usage[k] || 0) + 1;
   setOpen(false);
 }
 lsInput.addEventListener('input', () => {
-  LS.sel = 0; LS.sendErr = ''; LS.sendBusy = false;
-  if (lsConvMode() && Date.now() - (LS.convAt || 0) > 10e3) { LS.convAt = Date.now(); lsLoadConvs(); } // al escribir "@" se leen las conversaciones
+  LS.sel = 0;
   renderLS(); lsQueryFiles();
 });
 lsInput.addEventListener('keydown', (e) => {
-  // En modo "@": Tab (o → al final del texto) completa el nombre de la conversación elegida
-  if (lsConvMode() && ((e.key === 'Tab' && !e.shiftKey) || (e.key === 'ArrowRight' && lsInput.selectionStart === lsInput.value.length && lsGhostText()))) {
-    if (lsGhostText()) { e.preventDefault(); lsComplete(); return; }
-  }
   if (e.key === 'ArrowDown' || (e.key === 'Tab' && !e.shiftKey)) { e.preventDefault(); LS.sel = Math.min(LS.items.length - 1, LS.sel + 1); renderLS(); }
   else if (e.key === 'ArrowUp' || (e.key === 'Tab' && e.shiftKey)) { e.preventDefault(); LS.sel = Math.max(0, LS.sel - 1); renderLS(); }
   else if (e.key === 'Enter') { e.preventDefault(); lsOpen(LS.sel, e.ctrlKey); }
@@ -1594,15 +1410,14 @@ lsList.addEventListener('click', (e) => { const b = e.target.closest('.ls-item')
 lsList.addEventListener('mousemove', (e) => {
   const b = e.target.closest('.ls-item'); if (!b || +b.dataset.i === LS.sel) return;
   LS.sel = +b.dataset.i; lsList.querySelectorAll('.ls-item').forEach((x) => x.classList.toggle('sel', x === b));
-  if (lsConvMode()) renderGhost();
 });
 async function lsLoadIndex() { try { LS.idx = await notch.launcherIndex(); } catch {} if (S.view === 'search') renderLS(); }
-notch.onLauncherIndex((idx) => { LS.idx = { ...idx, usage: LS.idx.usage || {} }; if (S.view === 'search') renderLS(); });
+notch.onLauncherIndex((idx) => { LS.idx = { ...idx, usage: idx.usage || {} }; if (S.view === 'search') renderLS(); });
 notch.onLauncher(() => { if (S.open && S.view === 'search') setOpen(false); else { setOpen(true); setView('search'); } });
-// Atajo de la IA (Alt+Q por defecto): abre "Pregúntale a…" listo para escribir; pulsarlo otra vez lo cierra
+// Atajo de Gemini (Alt+Q por defecto): abre la pestaña de Gemini listo para escribir; pulsarlo otra vez lo cierra
 notch.onAskHotkey(() => {
-  if (S.open && S.view === 'claude' && S.typing) { setOpen(false); return; }
-  setOpen(true); setView('claude'); startTyping($('askText'));
+  if (S.open && S.view === 'ai' && S.typing) { setOpen(false); return; }
+  setOpen(true); setView('ai'); startTyping($('askText'));
 });
 lsLoadIndex();
 notch.config().then((c) => { $('lsKey').textContent = (c && c.launcherHotkey) || 'Alt+S'; });
